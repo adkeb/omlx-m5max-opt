@@ -1408,3 +1408,161 @@ def test_q8_mtp_head_not_tagged(head_bits, tagged):
 
     assert dispatch._config_for(model.proj) is not None
     assert (dispatch._config_for(model.head.proj) is not None) is tagged
+
+
+@requires_kernels
+@pytest.mark.parametrize("dtype", [mx.bfloat16, mx.float16])
+@pytest.mark.parametrize("act_gs,w_gs", [(64, 64), (64, 128), (128, 128)])
+def test_q8_nax32_prefill_routing_and_parity(monkeypatch, dtype, act_gs, w_gs):
+    from omlx.custom_kernels import nax_skinny_qmm
+    from omlx.custom_kernels.nax import is_nax_available
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    if not is_nax_available():
+        pytest.skip("M5 NAX required")
+
+    # Threshold guards: K<1024 (Shared_down), N<512 (GDN a/b), wide-K GS128 M<1024 stay off.
+    assert not dispatch._use_q8_nax32(2048, 512, 2048, 128, 128, 1, False, dtype, dtype, dtype)
+    assert not dispatch._use_q8_nax32(2048, 2048, 32, 64, 128, 1, False, dtype, dtype, dtype)
+    assert not dispatch._use_q8_nax32(512, 4096, 2048, 128, 128, 1, False, dtype, dtype, dtype)
+    assert dispatch._use_q8_nax32(1024, 4096, 2048, 128, 128, 1, False, dtype, dtype, dtype)
+
+    m, k, n = 137, 1024, 512
+    rng = np.random.default_rng(700 + act_gs + w_gs)
+    lin = _quantized_linear(k, n, 8, group_size=w_gs)
+    lin.set_dtype(dtype)
+    x = mx.array((rng.standard_normal((1, m, k)) * 0.4).astype(np.float32), dtype)
+    mx.eval(lin.weight, lin.scales, lin.biases, x)
+
+    calls = []
+    real_nax32 = nax_skinny_qmm.q8a8_nax_32
+
+    def spy_nax32(*args, **kwargs):
+        calls.append((args[6], args[7], kwargs.get("group_size"), kwargs.get("act_group_size")))
+        return real_nax32(*args, **kwargs)
+
+    monkeypatch.setattr(nax_skinny_qmm, "q8a8_nax_32", spy_nax32)
+    plan = dispatch.classify_linear(lin)
+    assert plan is not None
+    stage = dispatch.stage_a(x, plan.act_mode, plan.layout, group_size=act_gs)
+    got = dispatch.apply_plan(lin, stage, plan)
+    ref = lin(x)
+    mx.eval(got, ref)
+
+    assert calls == [(k, n, w_gs, act_gs)]
+    g = np.array(got.astype(mx.float32)).reshape(-1)
+    r = np.array(ref.astype(mx.float32)).reshape(-1)
+    assert np.isfinite(g).all()
+    cos = float(np.dot(g, r) / (np.linalg.norm(g) * np.linalg.norm(r) + 1e-12))
+    assert cos > 0.9995, f"Q8 NAX32 ({act_gs},{w_gs},{dtype}) cos={cos}"
+
+
+@requires_kernels
+@pytest.mark.parametrize("o_gs", [128, 64])
+def test_qsa_prefill_fused_o_proj_dense_and_sparse_parity(monkeypatch, o_gs):
+    import mlx.nn as nn
+
+    from omlx.custom_kernels import nax_skinny_qmm
+    from omlx.custom_kernels.nax import is_nax_available
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as compat
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    if not is_nax_available():
+        pytest.skip("M5 NAX required")
+
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp import TextConfig
+    from mlx_vlm.models.qwen4_exp import language
+
+    cfg = TextConfig(
+        model_type="qwen4_exp_text",
+        hidden_size=1024,
+        num_hidden_layers=1,
+        num_attention_heads=4,
+        linear_num_value_heads=4,
+        linear_num_key_heads=2,
+        linear_key_head_dim=128,
+        linear_value_head_dim=128,
+        linear_conv_kernel_dim=4,
+        num_experts=4,
+        num_experts_per_tok=2,
+        shared_expert_intermediate_size=256,
+        moe_intermediate_size=256,
+        rms_norm_eps=1e-6,
+        vocab_size=1024,
+        num_key_value_heads=2,
+        max_position_embeddings=2048,
+        hc_count=2,
+        hc_lowrank=32,
+        head_dim=256,
+        layer_types=["qwen_sparse_attention"],
+        ple_layer_ids=[],
+        ple_embed_dim=64,
+        ple_conv_kernel_size=3,
+        ngram_size=3,
+        heads_per_ngram=2,
+        ngram_vocab_size_base=17,
+        make_ngram_vocab_size_divisible_by=4,
+        split_ngram_parts=4,
+        indexer_n_heads=2,
+        indexer_kv_heads=1,
+        indexer_head_dim=64,
+        indexer_budget=140,
+        indexer_compress_ratio=4,
+        eos_token_id=1,
+        rope_parameters={
+            "rope_type": "default",
+            "rope_theta": 1000000.0,
+            "partial_rotary_factor": 0.25,
+            "mrope_section": [11, 11, 10],
+        },
+    )
+    attn = language.Qwen4ExpAttention(cfg)
+    attn.set_dtype(mx.bfloat16)
+    nn.quantize(
+        attn,
+        group_size=o_gs,
+        bits=8,
+        mode="affine",
+        class_predicate=lambda p, m: isinstance(m, nn.Linear),
+    )
+    mx.eval(attn.parameters())
+
+    rng = np.random.default_rng(900 + o_gs)
+    x0 = mx.array((rng.standard_normal((1, 137, 1024)) * 0.3).astype(np.float32), mx.bfloat16)
+    x1 = mx.array((rng.standard_normal((1, 141, 1024)) * 0.3).astype(np.float32), mx.bfloat16)
+    mx.eval(x0, x1)
+
+    calls = []
+    real_fused = nax_skinny_qmm.qsa_sigmoid_gate_stage_a
+
+    def spy_fused(output, gate, **kwargs):
+        calls.append((output.ndim, kwargs.get("gate_interleaved"), kwargs.get("group_size")))
+        return real_fused(output, gate, **kwargs)
+
+    monkeypatch.setattr(nax_skinny_qmm, "qsa_sigmoid_gate_stage_a", spy_fused)
+
+    # Untagged: stays off fused o_proj path completely.
+    c_ref = language.QSAKVCache()
+    ref0 = attn._gathered_text_prefill(x0, c_ref)
+    ref1 = attn._gathered_text_prefill(x1, c_ref)
+    mx.eval(ref0, ref1)
+    assert calls == []
+
+    # Tag o_proj only so QKV & indexer block selection stay bit-exact with reference:
+    # Chunk 0 (dense_rows == length) takes 4D BHLD zero-copy path;
+    # Chunk 1 (dense_rows < length, mixed/sparse) takes 3D zero-copy path.
+    setattr(attn.o_proj, dispatch._CONFIG_ATTR, dispatch.OqA8Config(min_tokens=128))
+    c_fast = language.QSAKVCache()
+    got0 = attn._gathered_text_prefill(x0, c_fast)
+    got1 = attn._gathered_text_prefill(x1, c_fast)
+    mx.eval(got0, got1)
+
+    assert calls == [(4, True, o_gs), (3, True, o_gs)]
+    for label, got, ref in (("dense_chunk0", got0, ref0), ("sparse_chunk1", got1, ref1)):
+        g = np.array(got.astype(mx.float32)).reshape(-1)
+        r = np.array(ref.astype(mx.float32)).reshape(-1)
+        assert np.isfinite(g).all()
+        cos = float(np.dot(g, r) / (np.linalg.norm(g) * np.linalg.norm(r) + 1e-12))
+        assert cos > 0.9995, f"QSA fused o_proj {label} (gs={o_gs}) cos={cos}"
+

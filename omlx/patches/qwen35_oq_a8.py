@@ -612,6 +612,52 @@ def _select_q8_tile(m: int, n: int, act_gs: int, w_gs: int) -> tuple[int, int, i
     return (fk, 2, 2)
 
 
+# Empirically measured crossover where zero-spill 32x32x32 uint4 INT8 NAX
+# (nax_skinny_qmm.q8a8_nax_32) beats both C++ fast.oq_a8_qmm_t (GS64) and
+# the 16x32x32 Metal kernel (GS128/mixed) across prefill chunks:
+# - K < 1024 (e.g. SharedExpert down_proj K=512) stays on 16x32x32 (BM=128).
+# - N < 512 (e.g. GDN in_proj_a/b N=32, small test shapes) stays on existing paths.
+# - Wide-K GS128 (K > N, e.g. GDN out_proj 4096->2048) engages from M >= 1024.
+_Q8_NAX32_MIN_M = 128
+_Q8_NAX32_MIN_K = 1024
+_Q8_NAX32_MIN_N = 512
+
+
+def _use_q8_nax32(
+    m: int,
+    k: int,
+    n: int,
+    act_gs: int,
+    w_gs: int,
+    split_k: int,
+    swz_m: bool,
+    out_dtype: mx.Dtype,
+    scales_dtype: mx.Dtype,
+    biases_dtype: mx.Dtype,
+) -> bool:
+    if (
+        split_k != 1
+        or swz_m
+        or m < _Q8_NAX32_MIN_M
+        or k < _Q8_NAX32_MIN_K
+        or n < _Q8_NAX32_MIN_N
+        or n % _Q8_TILE_N_MIN != 0
+        or k % w_gs != 0
+        or act_gs not in _Q8_GROUP_SIZES
+        or w_gs not in _Q8_GROUP_SIZES
+        or act_gs > w_gs
+        or out_dtype != scales_dtype
+        or biases_dtype != scales_dtype
+        or out_dtype not in (mx.float16, mx.bfloat16)
+    ):
+        return False
+    if k >= 4096 and w_gs == 128 and m < 1024:
+        return False
+    from omlx.custom_kernels.nax import is_nax_available
+
+    return is_nax_available()
+
+
 def oq_a8_qmm_staged(
     qa: mx.array,
     sa: mx.array,
@@ -645,6 +691,28 @@ def oq_a8_qmm_staged(
     m = 1
     for d in lead:
         m *= int(d)
+
+    if (
+        sa.ndim == 2
+        and ra.ndim == 2
+        and _use_q8_nax32(
+            m, k, n, act_gs, w_gs, split_k, swz_m, out_dtype, scales.dtype, biases.dtype
+        )
+    ):
+        from omlx.custom_kernels import nax_skinny_qmm
+
+        return nax_skinny_qmm.q8a8_nax_32(
+            qa.reshape(m, k),
+            sa,
+            ra,
+            weight,
+            scales,
+            biases,
+            k,
+            n,
+            group_size=w_gs,
+            act_group_size=act_gs,
+        ).reshape(*lead, n)
 
     # Fast pre-compiled native C++ path for standard GS64 N%64==0 SK=1 non-swizzled.
     if (
@@ -943,29 +1011,48 @@ def apply_plan(
             f"plan ({plan.layout}); quantize once per kernel layout."
         )
     weight, scales, biases = _prepared_weights(linear)
-    if (
-        plan.bits == 8
-        and (
+    if plan.bits == 8:
+        n_out = int(weight.shape[0])
+        k_in = int(stage.qa.shape[-1])
+        m_rows = 1
+        for dim in stage.qa.shape[:-1]:
+            m_rows *= int(dim)
+        if (
             plan.group_size != _GROUP_SIZE
             or stage.group_size != _GROUP_SIZE
-            or int(weight.shape[0]) % _Q8_TILE_N != 0
+            or n_out % _Q8_TILE_N != 0
             or split_k != 1
             or swz_m
-        )
-    ):
-        return oq_a8_qmm_staged(
-            stage.qa,
-            stage.sa,
-            stage.ra,
-            weight,
-            scales,
-            biases,
-            group_size=plan.group_size,
-            act_group_size=stage.group_size,
-            dtype=scales.dtype,
-            split_k=split_k,
-            swz_m=swz_m,
-        )
+            or (
+                stage.sa.ndim == 2
+                and stage.ra.ndim == 2
+                and _use_q8_nax32(
+                    m_rows,
+                    k_in,
+                    n_out,
+                    stage.group_size,
+                    plan.group_size,
+                    split_k,
+                    swz_m,
+                    scales.dtype,
+                    scales.dtype,
+                    biases.dtype,
+                )
+            )
+        ):
+            return oq_a8_qmm_staged(
+                stage.qa,
+                stage.sa,
+                stage.ra,
+                weight,
+                scales,
+                biases,
+                group_size=plan.group_size,
+                act_group_size=stage.group_size,
+                dtype=scales.dtype,
+                split_k=split_k,
+                swz_m=swz_m,
+            )
     from omlx.custom_kernels.quant_matmul import fast
 
     return fast.oq_a8_qmm_t(

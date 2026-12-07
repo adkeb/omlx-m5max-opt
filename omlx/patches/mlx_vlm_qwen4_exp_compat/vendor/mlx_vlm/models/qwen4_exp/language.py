@@ -2454,6 +2454,75 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         dense_rows = min(length, max(0, dense_rows - past_len))
         if length - dense_rows == 1:
             dense_rows -= 1  # Gathered QSA needs at least two query rows.
+        # Opt-in zero-copy fused output*sigmoid(gate)+StageA + 32x32x32 INT8 NAX
+        # for Q8 prefill o_proj (only when apply_qwen35_oq_a8_patch tagged o_proj).
+        prefill_o_proj_gs = 0
+        k_dim = self.num_attention_heads * self.head_dim
+        if not target_verify and batch * length >= 128:
+            from omlx.patches.qwen35_oq_a8 import _config_for
+
+            o_cfg = _config_for(self.o_proj)
+            if (
+                o_cfg is not None
+                and length >= o_cfg.min_tokens
+                and queries.dtype in (mx.bfloat16, mx.float16)
+                and type(self.o_proj).__name__
+                in ("QuantizedLinear", "_VLMQuantizedPrefillLinear")
+                and isinstance(self.o_proj, nn.QuantizedLinear)
+                and self.o_proj.bits == 8
+                and self.o_proj.group_size in (64, 128)
+                and self.o_proj.mode == "affine"
+                and self.o_proj.biases is not None
+                and self.o_proj.scales.dtype == queries.dtype
+                and self.o_proj.biases.dtype == queries.dtype
+                and "bias" not in self.o_proj
+                and self.head_dim % self.o_proj.group_size == 0
+                and int(self.o_proj.scales.shape[0]) % 32 == 0
+                and int(self.o_proj.scales.shape[1]) * self.o_proj.group_size == k_dim
+                and int(self.o_proj.weight.shape[1]) * 4 == k_dim
+                and is_nax_available()
+            ):
+                prefill_o_proj_gs = int(self.o_proj.group_size)
+
+        if prefill_o_proj_gs and dense_rows == length:
+            sdpa_out = mx.fast.scaled_dot_product_attention(
+                queries[:, :, :dense_rows],
+                keys[:, :, : past_len + dense_rows],
+                values[:, :, : past_len + dense_rows],
+                scale=self.scale,
+                mask="causal",
+            )
+            interleaved = (
+                q_proj_output.ndim == 3
+                and tuple(q_proj_output.shape) == (batch, length, 2 * k_dim)
+                and q_proj_output.dtype == sdpa_out.dtype
+            )
+            gate_in = q_proj_output if interleaved else gate
+            if gate_in.dtype == sdpa_out.dtype:
+                n_out = int(self.o_proj.scales.shape[0])
+                qa, sa, ra = nax_skinny_qmm.qsa_sigmoid_gate_stage_a(
+                    sdpa_out,
+                    gate_in,
+                    heads=self.num_attention_heads,
+                    head_dim=self.head_dim,
+                    gate_interleaved=interleaved,
+                    group_size=prefill_o_proj_gs,
+                )
+                return nax_skinny_qmm.q8a8_nax_32(
+                    qa,
+                    sa,
+                    ra,
+                    self.o_proj.weight,
+                    self.o_proj.scales,
+                    self.o_proj.biases,
+                    k_dim,
+                    n_out,
+                    group_size=prefill_o_proj_gs,
+                    act_group_size=prefill_o_proj_gs,
+                ).reshape(batch, length, n_out)
+            output = sdpa_out.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+            return self.o_proj(output * mx.sigmoid(gate))
+
         outputs = []
         if dense_rows:
             outputs.append(
@@ -2487,6 +2556,38 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
         output = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
         output = output.reshape(batch, length, -1)
+        if prefill_o_proj_gs:
+            interleaved = (
+                q_proj_output.ndim == 3
+                and tuple(q_proj_output.shape) == (batch, length, 2 * k_dim)
+                and q_proj_output.dtype == output.dtype
+            )
+            gate_in = q_proj_output if interleaved else gate
+            if (
+                output.shape == (batch, length, k_dim)
+                and gate_in.dtype == output.dtype
+            ):
+                n_out = int(self.o_proj.scales.shape[0])
+                qa, sa, ra = nax_skinny_qmm.qsa_sigmoid_gate_stage_a(
+                    output,
+                    gate_in,
+                    heads=self.num_attention_heads,
+                    head_dim=self.head_dim,
+                    gate_interleaved=interleaved,
+                    group_size=prefill_o_proj_gs,
+                )
+                return nax_skinny_qmm.q8a8_nax_32(
+                    qa,
+                    sa,
+                    ra,
+                    self.o_proj.weight,
+                    self.o_proj.scales,
+                    self.o_proj.biases,
+                    k_dim,
+                    n_out,
+                    group_size=prefill_o_proj_gs,
+                    act_group_size=prefill_o_proj_gs,
+                ).reshape(batch, length, n_out)
         gated = output * mx.sigmoid(gate)
         if target_verify:
             a8_out = self._oq_a8_o_proj(self.o_proj, gated)
