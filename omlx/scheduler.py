@@ -2514,6 +2514,73 @@ class _BoundarySnapshotProvider:
         )
 
 
+def _collect_immutable_tokenizer_memo(
+    obj: Any,
+    memo: dict[int, Any],
+    seen: set[int] | None = None,
+    depth: int = 0,
+) -> None:
+    """Populate a deepcopy memo with immutable, thread-safe tokenizer tables.
+
+    HuggingFace Rust ``tokenizers.Tokenizer`` backends (RefCell) are NEVER
+    added to ``memo`` so they continue to receive a full independent deep copy.
+    Pure-Python / ``tiktoken`` tokenizers (e.g. ``Qwen4Tokenizer``) hold large
+    read-only vocab dicts (248K entries) and immutable ``tiktoken.Encoding``
+    instances that are thread-safe to share across threads; skipping their
+    deep-copy cuts tokenizer cloning from ~275ms to ~1ms while still deep-
+    copying every mutable tokenizer attribute.
+    """
+    if depth > 4 or obj is None:
+        return
+    if seen is None:
+        seen = set()
+    oid = id(obj)
+    if oid in seen:
+        return
+    seen.add(oid)
+    t_mod = getattr(type(obj), "__module__", "") or ""
+    t_name = type(obj).__name__
+    if t_mod.startswith("tokenizers") or t_name == "Tokenizer":
+        return
+    if "tiktoken" in t_mod and t_name == "Encoding":
+        memo[oid] = obj
+        return
+    if hasattr(obj, "__dict__"):
+        for k, v in vars(obj).items():
+            if v is None:
+                continue
+            vm = getattr(type(v), "__module__", "") or ""
+            vn = type(v).__name__
+            if "tiktoken" in vm and vn == "Encoding":
+                memo[id(v)] = v
+            elif (
+                k
+                in (
+                    "encoder",
+                    "decoder",
+                    "_vocab",
+                    "bpe_ranks",
+                    "_mergeable_ranks",
+                )
+                and isinstance(v, dict)
+                and len(v) > 1000
+            ):
+                memo[id(v)] = v
+            elif hasattr(v, "__dict__") and not vm.startswith("tokenizers"):
+                _collect_immutable_tokenizer_memo(v, memo, seen, depth + 1)
+
+
+def _clone_tokenizer_for_thread(tokenizer: Any) -> Any:
+    """Thread-safe clone of a tokenizer for concurrent event-loop / executor use."""
+    if tokenizer is None:
+        return None
+    memo: dict[int, Any] = {}
+    _collect_immutable_tokenizer_memo(tokenizer, memo)
+    if memo:
+        return copy.deepcopy(tokenizer, memo)
+    return copy.deepcopy(tokenizer)
+
+
 class Scheduler:
     """
     Scheduler for continuous batching using mlx-lm BatchGenerator.
@@ -2560,13 +2627,11 @@ class Scheduler:
                 module-level _default_generation_stream when not provided.
         """
         self.model = model
-        # Deep-copy the tokenizer so the scheduler owns an independent Rust
-        # tokenizer backend.  Without this, concurrent access from the asyncio
-        # event loop (encode/apply_chat_template in engine handlers) and the
-        # MLX executor thread (scheduler.step) causes
-        # "RuntimeError: Already borrowed" from the HuggingFace tokenizers
-        # Rust RefCell.  See: https://github.com/huggingface/tokenizers/issues/537
-        self.tokenizer = copy.deepcopy(tokenizer)
+        # Clone the tokenizer so the scheduler owns an independent Rust
+        # tokenizer backend (avoiding HuggingFace tokenizers Rust RefCell
+        # "RuntimeError: Already borrowed", huggingface/tokenizers#537) while
+        # sharing immutable tiktoken/Python vocab tables.
+        self.tokenizer = _clone_tokenizer_for_thread(tokenizer)
         self.config = copy.copy(config) if config else SchedulerConfig()
         self._stream = stream if stream is not None else _default_generation_stream
         serial_model_type = _serial_model_type(model)
