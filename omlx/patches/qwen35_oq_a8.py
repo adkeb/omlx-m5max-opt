@@ -9,7 +9,9 @@ no patches.
 
 from __future__ import annotations
 
+import functools
 import logging
+from collections.abc import Sequence
 from dataclasses import dataclass
 from typing import Any
 
@@ -21,9 +23,10 @@ from .qwen35_packed_linear import PackedLinear
 
 logger = logging.getLogger(__name__)
 
-# Only Q4, Q5 and Q8 GS64 affine are routed; everything else is fallback.
+# Q4/Q5 support GS64 affine; Q8 supports both GS64 and GS128 affine.
 _SUPPORTED_BITS = frozenset((4, 5, 8))
 _GROUP_SIZE = 64
+_Q8_GROUP_SIZES = frozenset((64, 128))
 
 _PLAN_ATTR = "_omlx_oq_a8_plan"
 _PREPARED_ATTR = "_omlx_oq_a8_prepared"
@@ -137,8 +140,597 @@ _DEFAULT_VARIANT_Q5 = 800
 
 _VARIANT_MIN = 800
 
-# Q8 picks its tile by row count and ignores the variant; both tiles are this wide.
+# Native C++ Q8 GS64 tiles by 64 cols; the Metal Q8 kernel tiles by 32 cols
+# (covering N=32 GDN gate projections as well as GS128 projections).
 _Q8_TILE_N = 64
+_Q8_TILE_N_MIN = 32
+
+
+# --------------------------------------------------------------------------
+# Fast 1-launch Q8 Stage A and zero-spill GS64/GS128 INT8 NAX GEMM
+# --------------------------------------------------------------------------
+
+_Q8_A8_HEADER = r"""
+#include <metal_stdlib>
+#include <metal_simdgroup>
+#include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+using namespace metal;
+#define UNROLL _Pragma("clang loop unroll(full)")
+
+inline short2 oq_q8_frag_coord(ushort lane) {
+    const short qid = lane >> 2;
+    const short y = (qid & 4) | ((lane >> 1) & 3);
+    const short x = ((qid & 2) | (lane & 1)) * 4;
+    return short2(x, y);
+}
+"""
+
+# Single-launch per-group INT8 activation quantization (bit-exact to the
+# 3-launch oq_a8_stage_a_natural for GS=64, and natively supports GS=128).
+# Emits Qa [M, K] int8, Sa [K/GS, M] float32, Ra [K/GS, M] int16.
+_STAGE_A_Q8_1L_SOURCE = r"""
+    constexpr int VEC = GS / 32;  // 2 for GS=64, 4 for GS=128
+    const int M = int(x_shape[0]);
+    const int K = int(x_shape[1]);
+    const int NG = K / GS;
+    const int row = int(threadgroup_position_in_grid.x);
+    if (row >= M) return;
+
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const device T* xr = x + size_t(row) * size_t(K);
+    device int8_t* qr = qa + size_t(row) * size_t(K);
+
+    for (int g = int(sg); g < NG; g += 8) {
+        const auto xv = *(const device vec<T, VEC>*)(xr + g * GS + int(lane) * VEC);
+        float fv[VEC];
+        float amax = 0.0f;
+        UNROLL for (int i = 0; i < VEC; ++i) {
+            fv[i] = float(xv[i]);
+            amax = max(amax, fabs(fv[i]));
+        }
+        amax = simd_max(amax);
+        const float scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        const float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        if (lane == 0) {
+            sa[size_t(g) * size_t(M) + size_t(row)] = scale;
+        }
+        vec<int8_t, VEC> qv;
+        int lsum = 0;
+        UNROLL for (int i = 0; i < VEC; ++i) {
+            const int qi = int(clamp(rint(fv[i] * inv_scale), -127.0f, 127.0f));
+            qv[i] = int8_t(qi);
+            lsum += qi;
+        }
+        *(device vec<int8_t, VEC>*)(qr + g * GS + int(lane) * VEC) = qv;
+        const int gsum = simd_sum(lsum);
+        if (lane == 0) {
+            ra[size_t(g) * size_t(M) + size_t(row)] = short(gsum);
+        }
+    }
+"""
+
+# Zero-spill 16x32xFK (nacc=2, 0 B TG, 128-bit uint4 W + 64-bit uint2 Qa)
+# Q8 A8 NAX GEMM supporting:
+#   - (ACT_GS=64, W_GS=64), (ACT_GS=128, W_GS=128), and mixed (ACT_GS=64, W_GS=128)
+#   - N % 32 == 0 (WN=1 for N=32, WN=2/4 for wider N)
+#   - Split-K (SK=1 writes T[M, N] directly; SK>1 writes float[SK, M, N] partials)
+#   - SWZ_M=1 (swaps grid.x/grid.y for huge-N projections like lm_head)
+_Q8_A8_GEMM_SOURCE = r"""
+    constexpr int kFragM = 16;
+    constexpr int kFragN = 32;
+    constexpr int kSubGroups = ACT_GS / 64;   // 1 for ACT_GS=64, 2 for ACT_GS=128
+    constexpr int kWords64 = 16;
+    constexpr int kWordsG = ACT_GS / 4;
+    constexpr uint32_t kCenter = 0x80808080u;
+    constexpr int BM = kFragN * WM;           // 32 * WM
+    constexpr int BN = 2 * kFragM * WN;       // 32 * WN
+
+    const int M = int(qa_shape[0]);
+    const int K = int(qa_shape[1]);
+    const int N = int(w_shape[0]);
+    const int groups = K / ACT_GS;
+    const int w_groups = K / W_GS;
+
+    const int n_tiles = N / BN;
+    const int tg_x = int(threadgroup_position_in_grid.x);
+    const int tg_y = int(threadgroup_position_in_grid.y);
+    int tile_n, tile_m, sk_id;
+    if constexpr (SWZ_M == 0) {
+        if constexpr (SK == 1) {
+            tile_n = tg_x;
+            tile_m = tg_y;
+            sk_id = 0;
+        } else {
+            sk_id = tg_x / n_tiles;
+            tile_n = tg_x - sk_id * n_tiles;
+            tile_m = tg_y;
+        }
+    } else {
+        const int m_tiles = (M + BM - 1) / BM;
+        if constexpr (SK == 1) {
+            tile_m = tg_x;
+            tile_n = tg_y;
+            sk_id = 0;
+        } else {
+            sk_id = tg_x / m_tiles;
+            tile_m = tg_x - sk_id * m_tiles;
+            tile_n = tg_y;
+        }
+    }
+
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const int sg_m = sg % WM;
+    const int sg_n = sg / WM;
+    const int tok_base = tile_m * BM + sg_m * kFragN;
+    const int n_base = tile_n * BN + sg_n * (2 * kFragM);
+    if (tok_base >= M || n_base >= N) return;
+
+    const int g_start = (SK == 1) ? 0 : ((groups * sk_id) / SK);
+    const int g_end = (SK == 1) ? groups : ((groups * (sk_id + 1)) / SK);
+
+    const ushort lane = ushort(thread_index_in_simdgroup);
+    const short2 coord = oq_q8_frag_coord(lane);
+    const int y = int(coord.y);
+    const int x = int(coord.x);
+    const int cx = x >> 2;
+
+    constexpr auto desc_acc = mpp::tensor_ops::matmul2d_descriptor(
+        kFragM, kFragN, FK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+    constexpr auto desc_set = mpp::tensor_ops::matmul2d_descriptor(
+        kFragM, kFragN, FK, false, true, false,
+        mpp::tensor_ops::matmul2d_descriptor::mode::multiply);
+    mpp::tensor_ops::matmul2d<desc_acc, metal::execution_simdgroup> op_acc;
+    mpp::tensor_ops::matmul2d<desc_set, metal::execution_simdgroup> op_set;
+
+    auto ct_a = op_acc.template get_left_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    auto ct_b = op_acc.template get_right_input_cooperative_tensor<int8_t, int8_t, int32_t>();
+    using ta_t = metal::remove_addrspace_t<decltype(ct_a)>;
+    using tb_t = metal::remove_addrspace_t<decltype(ct_b)>;
+
+    auto acc0 = op_acc.template get_destination_cooperative_tensor<ta_t, tb_t, int32_t>();
+    auto acc1 = op_acc.template get_destination_cooperative_tensor<ta_t, tb_t, int32_t>();
+
+    float Cf[2][16];
+    UNROLL for (int i = 0; i < 2; ++i)
+      UNROLL for (int e = 0; e < 16; ++e) Cf[i][e] = 0.0f;
+
+    const int n_lane = n_base + y;
+    const int w_row = K >> 2;
+    const device uint32_t* wbase = w + size_t(n_lane) * size_t(w_row);
+    const size_t w_s8 = size_t(8) * size_t(w_row);
+    const size_t w_s16 = size_t(16) * size_t(w_row);
+
+    const device T* srow = scales + size_t(n_lane) * size_t(w_groups);
+    const device T* brow = biases + size_t(n_lane) * size_t(w_groups);
+    const size_t m_s8 = size_t(8) * size_t(w_groups);
+    const size_t m_s16 = size_t(16) * size_t(w_groups);
+
+    const bool vec_ok = (M & 3) == 0;
+
+    for (int g = g_start; g < g_end; ++g) {
+        UNROLL for (int sub = 0; sub < kSubGroups; ++sub) {
+            const size_t w_off = size_t(g) * kWordsG + size_t(sub) * kWords64;
+            const size_t k_off = size_t(g) * ACT_GS + size_t(sub) * 64 + size_t(cx) * 16;
+
+            uint4 wg[4];
+            UNROLL for (int q = 0; q < 4; ++q) {
+                const device uint32_t* wr = wbase + (q & 1) * w_s8 + (q >> 1) * w_s16 + w_off;
+                wg[q] = reinterpret_cast<const device uint4*>(wr)[cx];
+            }
+
+            if constexpr (FK == 16) {
+                UNROLL for (int t = 0; t < 4; ++t) {
+                    UNROLL for (int q = 0; q < 4; ++q) {
+                        const int base = (q >> 1) * 8 + (q & 1) * 4;
+                        const int m = min(tok_base + y + (q & 1) * 8 + (q >> 1) * 16, M - 1);
+                        const char4 quad = as_type<char4>(
+                            *reinterpret_cast<const device uint32_t*>(qa + size_t(m) * size_t(K) + k_off + size_t(t) * 4));
+                        ct_b[base + 0] = quad.x; ct_b[base + 1] = quad.y;
+                        ct_b[base + 2] = quad.z; ct_b[base + 3] = quad.w;
+                    }
+                    UNROLL for (int i = 0; i < 2; ++i) {
+                        UNROLL for (int r = 0; r < 2; ++r) {
+                            const char4 quad = as_type<char4>(wg[i * 2 + r][t] ^ kCenter);
+                            ct_a[r * 4 + 0] = quad.x; ct_a[r * 4 + 1] = quad.y;
+                            ct_a[r * 4 + 2] = quad.z; ct_a[r * 4 + 3] = quad.w;
+                        }
+                        if (sub == 0 && t == 0) {
+                            if (i == 0) op_set.run(ct_a, ct_b, acc0);
+                            else op_set.run(ct_a, ct_b, acc1);
+                        } else {
+                            if (i == 0) op_acc.run(ct_a, ct_b, acc0);
+                            else op_acc.run(ct_a, ct_b, acc1);
+                        }
+                    }
+                }
+            } else {
+                UNROLL for (int s = 0; s < 2; ++s) {
+                    UNROLL for (int q = 0; q < 4; ++q) {
+                        const int base = (q >> 1) * 8 + (q & 1) * 4;
+                        const int m = min(tok_base + y + (q & 1) * 8 + (q >> 1) * 16, M - 1);
+                        const uint2 pair = *reinterpret_cast<const device uint2*>(
+                            qa + size_t(m) * size_t(K) + k_off + size_t(s) * 8);
+                        const char4 q0 = as_type<char4>(pair.x);
+                        const char4 q1 = as_type<char4>(pair.y);
+                        ct_b[base + 0] = q0.x; ct_b[base + 1] = q0.y;
+                        ct_b[base + 2] = q0.z; ct_b[base + 3] = q0.w;
+                        ct_b[16 + base + 0] = q1.x; ct_b[16 + base + 1] = q1.y;
+                        ct_b[16 + base + 2] = q1.z; ct_b[16 + base + 3] = q1.w;
+                    }
+                    UNROLL for (int i = 0; i < 2; ++i) {
+                        UNROLL for (int r = 0; r < 2; ++r) {
+                            const char4 q0 = as_type<char4>(wg[i * 2 + r][s * 2 + 0] ^ kCenter);
+                            const char4 q1 = as_type<char4>(wg[i * 2 + r][s * 2 + 1] ^ kCenter);
+                            ct_a[r * 4 + 0] = q0.x; ct_a[r * 4 + 1] = q0.y;
+                            ct_a[r * 4 + 2] = q0.z; ct_a[r * 4 + 3] = q0.w;
+                            ct_a[8 + r * 4 + 0] = q1.x; ct_a[8 + r * 4 + 1] = q1.y;
+                            ct_a[8 + r * 4 + 2] = q1.z; ct_a[8 + r * 4 + 3] = q1.w;
+                        }
+                        if (sub == 0 && s == 0) {
+                            if (i == 0) op_set.run(ct_a, ct_b, acc0);
+                            else op_set.run(ct_a, ct_b, acc1);
+                        } else {
+                            if (i == 0) op_acc.run(ct_a, ct_b, acc0);
+                            else op_acc.run(ct_a, ct_b, acc1);
+                        }
+                    }
+                }
+            }
+        }
+
+        const size_t rbase = size_t(g) * size_t(M);
+        float r_g[2][4], r_c[2][4], s_g[2][4];
+        UNROLL for (int h = 0; h < 2; ++h) {
+            const int t0 = tok_base + h * kFragM + x;
+            if constexpr (VEC_META != 0) {
+                const int tm4 = min(t0, M - 4);
+                const short4 rv = *reinterpret_cast<const device short4*>(ra + rbase + size_t(tm4));
+                const float4 sv = *reinterpret_cast<const device float4*>(sa + rbase + size_t(tm4));
+                UNROLL for (int c = 0; c < 4; ++c) {
+                    r_g[h][c] = float(rv[c]);
+                    r_c[h][c] = 128.0f * r_g[h][c];
+                    s_g[h][c] = sv[c];
+                }
+            } else {
+                UNROLL for (int c = 0; c < 4; ++c) {
+                    const int tm = min(t0 + c, M - 1);
+                    r_g[h][c] = float(ra[rbase + size_t(tm)]);
+                    r_c[h][c] = 128.0f * r_g[h][c];
+                    s_g[h][c] = sa[rbase + size_t(tm)];
+                }
+            }
+        }
+        const int wg_idx = (ACT_GS == W_GS) ? g : (g >> 1);
+        float swv[2][2], bwv[2][2];
+        UNROLL for (int i = 0; i < 2; ++i)
+          UNROLL for (int r = 0; r < 2; ++r) {
+            const size_t off = size_t(r) * m_s8 + size_t(i) * m_s16;
+            swv[i][r] = float(srow[off + wg_idx]);
+            bwv[i][r] = float(brow[off + wg_idx]);
+          }
+        UNROLL for (int e = 0; e < 16; ++e) {
+            const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+            Cf[0][e] = metal::fma(s_g[h][c], metal::fma(swv[0][r], float(acc0[e]) + r_c[h][c], bwv[0][r] * r_g[h][c]), Cf[0][e]);
+            Cf[1][e] = metal::fma(s_g[h][c], metal::fma(swv[1][r], float(acc1[e]) + r_c[h][c], bwv[1][r] * r_g[h][c]), Cf[1][e]);
+        }
+    }
+
+    const size_t sk_base = (SK == 1) ? 0 : (size_t(sk_id) * size_t(M) * size_t(N));
+    UNROLL for (int i = 0; i < 2; ++i) {
+        UNROLL for (int e = 0; e < 16; ++e) {
+            const int h = e >> 3, r = (e & 7) >> 2, c = e & 3;
+            const int m = tok_base + h * kFragM + x + c;
+            if (m < M) {
+                const int n = n_base + i * kFragM + y + r * 8;
+                out[sk_base + size_t(m) * size_t(N) + size_t(n)] = static_cast<OUT_T>(Cf[i][e]);
+            }
+        }
+    }
+"""
+
+_SPLITK_REDUCE_SOURCE = r"""
+    const size_t idx = size_t(thread_position_in_grid.x);
+    const size_t total = size_t(parts_shape[1]) * size_t(parts_shape[2]);
+    if (idx >= total) return;
+    float acc = 0.0f;
+    UNROLL for (int s = 0; s < SK; ++s) {
+        acc += parts[size_t(s) * total + idx];
+    }
+    out[idx] = static_cast<T>(acc);
+"""
+
+
+_SWIGLU_STAGE_A_Q8_SOURCE = r"""
+    constexpr int VEC = GS / 32;  // 2 for GS=64, 4 for GS=128
+    const int M = int(g_in_shape[0]);
+    const int K = int(g_in_shape[1]);
+    const int NG = K / GS;
+    const int row = int(threadgroup_position_in_grid.x);
+    if (row >= M) return;
+
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    const device T* gr = g_in + size_t(row) * size_t(K);
+    const device T* ur = u_in + size_t(row) * size_t(K);
+    device int8_t* qr = qa + size_t(row) * size_t(K);
+
+    for (int g = int(sg); g < NG; g += 8) {
+        const auto gv = *(const device vec<T, VEC>*)(gr + g * GS + int(lane) * VEC);
+        const auto uv = *(const device vec<T, VEC>*)(ur + g * GS + int(lane) * VEC);
+        float fv[VEC];
+        float amax = 0.0f;
+        UNROLL for (int i = 0; i < VEC; ++i) {
+            const float gf = float(gv[i]);
+            const float silu_g = gf / (1.0f + metal::fast::exp(-gf));
+            const float hv = float(T(silu_g * float(uv[i])));
+            fv[i] = hv;
+            amax = max(amax, fabs(hv));
+        }
+        amax = simd_max(amax);
+        const float scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+        const float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+        if (lane == 0) {
+            sa[size_t(g) * size_t(M) + size_t(row)] = scale;
+        }
+        vec<int8_t, VEC> qv;
+        int lsum = 0;
+        UNROLL for (int i = 0; i < VEC; ++i) {
+            const int qi = int(clamp(rint(fv[i] * inv_scale), -127.0f, 127.0f));
+            qv[i] = int8_t(qi);
+            lsum += qi;
+        }
+        *(device vec<int8_t, VEC>*)(qr + g * GS + int(lane) * VEC) = qv;
+        const int gsum = simd_sum(lsum);
+        if (lane == 0) {
+            ra[size_t(g) * size_t(M) + size_t(row)] = short(gsum);
+        }
+    }
+"""
+
+
+@functools.lru_cache(maxsize=None)
+def _swiglu_stage_a_q8_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_oq_a8_swiglu_stage_a_1l",
+        input_names=["g_in", "u_in"],
+        output_names=["qa", "sa", "ra"],
+        header=_Q8_A8_HEADER,
+        source=_SWIGLU_STAGE_A_Q8_SOURCE,
+    )
+
+
+def oq_a8_swiglu_stage_a_fast(
+    g: mx.array, u: mx.array, *, group_size: int = 64
+) -> StageA:
+    """Fused SwiGLU(g, u) + 1-launch INT8 Stage A (GS=64 or GS=128)."""
+    lead = g.shape[:-1]
+    k = int(g.shape[-1])
+    m = 1
+    for d in lead:
+        m *= int(d)
+    g2 = mx.contiguous(g).reshape(m, k)
+    u2 = mx.contiguous(u).reshape(m, k)
+    ng = k // group_size
+    qa, sa, ra = _swiglu_stage_a_q8_kernel()(
+        inputs=[g2, u2],
+        template=[("T", g.dtype), ("GS", group_size)],
+        grid=(m * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(m, k), (ng, m), (ng, m)],
+        output_dtypes=[mx.int8, mx.float32, mx.int16],
+    )
+    return StageA(
+        qa=qa.reshape(*lead, k),
+        sa=sa,
+        ra=ra,
+        act_mode=_ACT_MODE_G64,
+        layout=_LAYOUT_NATURAL,
+        group_size=group_size,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _stage_a_q8_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_oq_a8_stage_a_1l",
+        input_names=["x"],
+        output_names=["qa", "sa", "ra"],
+        header=_Q8_A8_HEADER,
+        source=_STAGE_A_Q8_1L_SOURCE,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _q8_a8_gemm_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_oq_a8_q8_nax",
+        input_names=["qa", "sa", "ra", "w", "scales", "biases"],
+        output_names=["out"],
+        header=_Q8_A8_HEADER,
+        source=_Q8_A8_GEMM_SOURCE,
+    )
+
+
+@functools.lru_cache(maxsize=None)
+def _splitk_reduce_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_oq_a8_splitk_reduce",
+        input_names=["parts"],
+        output_names=["out"],
+        header=_Q8_A8_HEADER,
+        source=_SPLITK_REDUCE_SOURCE,
+    )
+
+
+def oq_a8_stage_a_fast(
+    x: mx.array, *, group_size: int = 64
+) -> tuple[mx.array, mx.array, mx.array]:
+    """Single-launch per-group INT8 Stage A for Q8 A8 (GS=64 or GS=128).
+
+    Returns ``(qa, sa, ra)`` with ``qa`` matching ``x.shape`` (int8),
+    ``sa`` ``[K // group_size, M]`` (float32), and ``ra`` ``[K // group_size, M]``
+    (int16). Bit-exact to the 3-launch ``fast.oq_a8_stage_a_natural(x, 1)`` for GS=64.
+    """
+    if group_size not in _Q8_GROUP_SIZES:
+        raise ValueError(f"Unsupported Q8 Stage-A group_size={group_size}")
+    lead = x.shape[:-1]
+    k = int(x.shape[-1])
+    if k % group_size != 0:
+        raise ValueError(f"K={k} is not a multiple of group_size={group_size}")
+    m = 1
+    for d in lead:
+        m *= int(d)
+    x2 = mx.contiguous(x).reshape(m, k)
+    ng = k // group_size
+    qa, sa, ra = _stage_a_q8_kernel()(
+        inputs=[x2],
+        template=[("T", x.dtype), ("GS", group_size)],
+        grid=(m * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(m, k), (ng, m), (ng, m)],
+        output_dtypes=[mx.int8, mx.float32, mx.int16],
+    )
+    return qa.reshape(*lead, k), sa, ra
+
+
+def _select_q8_tile(m: int, n: int, act_gs: int, w_gs: int) -> tuple[int, int, int]:
+    """Pick zero-spill (FK, WM, WN) for Q8 A8 NAX."""
+    if n % 64 != 0:
+        # N=32 (e.g. GDN in_proj_a/b): single 32-col simdgroup across N.
+        return (16 if m < 512 else 32, 1 if m <= 32 else 2, 1)
+    if m <= 64:
+        return (16, 1, 2)
+    fk = 32 if (w_gs == 128 or act_gs == 128) else 16
+    if m < 1024:
+        return (fk, 2, 2)
+    if n >= 4096 and m >= 4096 and n % 128 == 0:
+        return (fk, 2, 4)
+    if n >= 1024:
+        return (fk, 4, 2)
+    return (fk, 2, 2)
+
+
+def oq_a8_qmm_staged(
+    qa: mx.array,
+    sa: mx.array,
+    ra: mx.array,
+    weight: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    *,
+    group_size: int = 64,
+    act_group_size: int | None = None,
+    dtype: mx.Dtype | None = None,
+    split_k: int = 1,
+    swz_m: bool = False,
+) -> mx.array:
+    """Run zero-spill Q8 A8 NAX GEMM on pre-quantized ``(qa, sa, ra)``.
+
+    Supports ``group_size`` in ``(64, 128)``, mixed ``act_group_size=64`` with
+    ``group_size=128`` weights, ``N % 32 == 0``, Split-K (``split_k in (1, 2, 4)``),
+    and ``swz_m=True`` (M-outer grid for huge N such as ``lm_head``).
+    """
+    act_gs = group_size if act_group_size is None else int(act_group_size)
+    w_gs = int(group_size)
+    if act_gs not in _Q8_GROUP_SIZES or w_gs not in _Q8_GROUP_SIZES or act_gs > w_gs:
+        raise ValueError(f"Unsupported Q8 group sizes act={act_gs} w={w_gs}")
+    out_dtype = scales.dtype if dtype is None else dtype
+    lead = qa.shape[:-1]
+    k = int(qa.shape[-1])
+    n = int(weight.shape[0])
+    if n % _Q8_TILE_N_MIN != 0 or k % w_gs != 0:
+        raise ValueError(f"Incompatible Q8 A8 shape N={n} K={k} w_gs={w_gs}")
+    m = 1
+    for d in lead:
+        m *= int(d)
+
+    # Fast pre-compiled native C++ path for standard GS64 N%64==0 SK=1 non-swizzled.
+    if (
+        act_gs == 64
+        and w_gs == 64
+        and n % _Q8_TILE_N == 0
+        and split_k == 1
+        and not swz_m
+    ):
+        from omlx.custom_kernels.quant_matmul import fast
+
+        return fast.oq_a8_qmm_t(
+            qa, sa, ra, weight, scales, biases, 8, _ACT_MODE_G64, _DEFAULT_VARIANT_Q4, packed=False
+        )
+
+    qa2 = qa.reshape(m, k)
+    sk = int(split_k)
+    if sk not in (1, 2, 4):
+        raise ValueError(f"split_k must be 1, 2, or 4 (got {sk})")
+    if sk > 1 and (k // act_gs) < sk:
+        sk = 1
+    fk, wm, wn = _select_q8_tile(m, n, act_gs, w_gs)
+    bm = 32 * wm
+    bn = 32 * wn
+    n_tiles = n // bn
+    m_tiles = (m + bm - 1) // bm
+    swz = 1 if swz_m else 0
+    if swz == 0:
+        gx = n_tiles * sk
+        gy = m_tiles
+    else:
+        gx = m_tiles * sk
+        gy = n_tiles
+
+    vec_meta = 1 if (m >= 4 and (m & 3) == 0 and (k // act_gs) * m >= 8) else 0
+    if sk == 1:
+        (out,) = _q8_a8_gemm_kernel()(
+            inputs=[qa2, sa, ra, weight, scales, biases],
+            template=[
+                ("T", out_dtype),
+                ("OUT_T", out_dtype),
+                ("ACT_GS", act_gs),
+                ("W_GS", w_gs),
+                ("FK", fk),
+                ("WM", wm),
+                ("WN", wn),
+                ("SK", 1),
+                ("SWZ_M", swz),
+                ("VEC_META", vec_meta),
+            ],
+            grid=(gx * 32, gy * wn, wm),
+            threadgroup=(32, wn, wm),
+            output_shapes=[(m, n)],
+            output_dtypes=[out_dtype],
+        )
+        return out.reshape(*lead, n)
+
+    (parts,) = _q8_a8_gemm_kernel()(
+        inputs=[qa2, sa, ra, weight, scales, biases],
+        template=[
+            ("T", out_dtype),
+            ("OUT_T", mx.float32),
+            ("ACT_GS", act_gs),
+            ("W_GS", w_gs),
+            ("FK", fk),
+            ("WM", wm),
+            ("WN", wn),
+            ("SK", sk),
+            ("SWZ_M", swz),
+            ("VEC_META", vec_meta),
+        ],
+        grid=(gx * 32, gy * wn, wm),
+        threadgroup=(32, wn, wm),
+        output_shapes=[(sk, m, n)],
+        output_dtypes=[mx.float32],
+    )
+    total = m * n
+    (out,) = _splitk_reduce_kernel()(
+        inputs=[parts],
+        template=[("T", out_dtype), ("SK", sk)],
+        grid=(((total + 255) // 256) * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(m, n)],
+        output_dtypes=[out_dtype],
+    )
+    return out.reshape(*lead, n)
 
 
 def _variant_for_bits(bits: int) -> int:
@@ -173,7 +765,12 @@ def _classify_uncached(linear: Any) -> OqA8Plan | None:
         return None
     bits = getattr(linear, "bits", None)
     group_size = getattr(linear, "group_size", None)
-    if bits not in _SUPPORTED_BITS or group_size != _GROUP_SIZE:
+    if bits not in _SUPPORTED_BITS:
+        return None
+    if bits == 8:
+        if group_size not in _Q8_GROUP_SIZES:
+            return None
+    elif group_size != _GROUP_SIZE:
         return None
     if "bias" in linear:
         return None
@@ -194,16 +791,19 @@ def _classify_uncached(linear: Any) -> OqA8Plan | None:
 
     # The packed layout is the one MLX already stores and oMLX already
     # validates; no checkpoint conversion is required.
-    input_dim = scales.shape[1] * _GROUP_SIZE
+    gs = int(group_size)
+    input_dim = scales.shape[1] * gs
     if weight.shape[1] * 32 != input_dim * int(bits):
         return None
-    return _plan_for(int(bits), weight.shape[0])
+    return _plan_for(int(bits), weight.shape[0], group_size=gs)
 
 
-def _plan_for(bits: int, n: int, packed: bool = False) -> OqA8Plan | None:
+def _plan_for(
+    bits: int, n: int, packed: bool = False, group_size: int = _GROUP_SIZE
+) -> OqA8Plan | None:
     plan = OqA8Plan(
         bits=bits,
-        group_size=_GROUP_SIZE,
+        group_size=group_size,
         act_mode=_act_mode_for_bits(bits),
         variant=_variant_for_bits(bits),
         packed=packed,
@@ -211,9 +811,9 @@ def _plan_for(bits: int, n: int, packed: bool = False) -> OqA8Plan | None:
 
     from omlx.custom_kernels.quant_matmul import fast
 
-    # N must tile exactly; the kernel refuses partial column tiles so the
-    # weight decoder can stay bounds-check free.
-    tile_bn = _Q8_TILE_N if bits == 8 else _variant_bn(plan.variant)
+    # N must tile exactly; Q8 supports N % 32 == 0 via the Metal NAX kernel
+    # (N % 64 == 0 for GS64 still takes the pre-compiled C++ fast path).
+    tile_bn = _Q8_TILE_N_MIN if bits == 8 else _variant_bn(plan.variant)
     if n % tile_bn != 0:
         logger.debug(
             "oq_a8: N=%d is not a multiple of BN=%d; leaving this projection "
@@ -289,29 +889,47 @@ class StageA:
     ra: mx.array
     act_mode: int
     layout: int = _LAYOUT_V8
+    group_size: int = _GROUP_SIZE
 
 
 def stage_a(
-    x: mx.array, act_mode: int = _ACT_MODE_ROW, layout: int = _LAYOUT_V8
+    x: mx.array,
+    act_mode: int = _ACT_MODE_ROW,
+    layout: int = _LAYOUT_V8,
+    group_size: int = _GROUP_SIZE,
 ) -> StageA:
     """Quantize one activation into the layout the kernel reads.
 
     For Q4/Q5, Qa carries the schedule's within-group K order, and Ra (and Sa
     in per-group mode) come back group-major to match the weight metadata. Q8
-    keeps Qa in checkpoint order and only transposes the metadata. Qa is
-    rebuilt on every prefill, which uses temporary activation memory without
-    changing the checkpoint.
+    keeps Qa in checkpoint order via a single-launch Metal Stage A (GS64 or
+    GS128). Qa is rebuilt on every prefill, which uses temporary activation
+    memory without changing the checkpoint.
     """
+    if layout == _LAYOUT_NATURAL and act_mode == _ACT_MODE_G64:
+        qa, sa, ra = oq_a8_stage_a_fast(x, group_size=group_size)
+        return StageA(
+            qa=qa, sa=sa, ra=ra, act_mode=act_mode, layout=layout, group_size=group_size
+        )
     from omlx.custom_kernels.quant_matmul import fast
 
     if layout == _LAYOUT_NATURAL:
         qa, sa, ra = fast.oq_a8_stage_a_natural(x, act_mode)
     else:
         qa, sa, ra = fast.oq_a8_stage_a_v8(x, act_mode)
-    return StageA(qa=qa, sa=sa, ra=ra, act_mode=act_mode, layout=layout)
+    return StageA(
+        qa=qa, sa=sa, ra=ra, act_mode=act_mode, layout=layout, group_size=_GROUP_SIZE
+    )
 
 
-def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
+def apply_plan(
+    linear: Any,
+    stage: StageA,
+    plan: OqA8Plan,
+    *,
+    split_k: int = 1,
+    swz_m: bool = False,
+) -> mx.array:
     """Run one projection against an already-quantized activation."""
     if stage.act_mode != plan.act_mode:
         raise ValueError(
@@ -324,9 +942,32 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
             f"Stage-A layout {stage.layout} does not match the projection's "
             f"plan ({plan.layout}); quantize once per kernel layout."
         )
+    weight, scales, biases = _prepared_weights(linear)
+    if (
+        plan.bits == 8
+        and (
+            plan.group_size != _GROUP_SIZE
+            or stage.group_size != _GROUP_SIZE
+            or int(weight.shape[0]) % _Q8_TILE_N != 0
+            or split_k != 1
+            or swz_m
+        )
+    ):
+        return oq_a8_qmm_staged(
+            stage.qa,
+            stage.sa,
+            stage.ra,
+            weight,
+            scales,
+            biases,
+            group_size=plan.group_size,
+            act_group_size=stage.group_size,
+            dtype=scales.dtype,
+            split_k=split_k,
+            swz_m=swz_m,
+        )
     from omlx.custom_kernels.quant_matmul import fast
 
-    weight, scales, biases = _prepared_weights(linear)
     return fast.oq_a8_qmm_t(
         stage.qa,
         stage.sa,
@@ -341,31 +982,104 @@ def apply_plan(linear: Any, stage: StageA, plan: OqA8Plan) -> mx.array:
     )
 
 
-def oq_a8_linear(linear: Any, x: mx.array) -> mx.array:
+def _call_stage_a(
+    x: mx.array, act_mode: int, layout: int, group_size: int = _GROUP_SIZE
+) -> StageA:
+    """Keep the 3-arg call signature for GS64 so test spies keep working."""
+    if group_size == _GROUP_SIZE:
+        return stage_a(x, act_mode, layout)
+    return stage_a(x, act_mode, layout, group_size=group_size)
+
+
+def oq_a8_linear(
+    linear: Any,
+    x: mx.array,
+    *,
+    min_tokens: int | None = None,
+    split_k: int = 1,
+    swz_m: bool = False,
+) -> mx.array:
     """Single projection with no shared activation; falls back transparently."""
     config = _config_for(linear)
-    plan = classify_linear(linear) if config is not None else None
-    if plan is None or not _shape_eligible(x, config):
+    if config is None:
         return linear(x)
-    return apply_plan(linear, stage_a(x, plan.act_mode, plan.layout), plan)
+    if min_tokens is not None:
+        config = OqA8Config(min_tokens=int(min_tokens))
+    plan = classify_linear(linear)
+    if plan is None or not _shape_eligible(x, config, group_size=plan.group_size):
+        return linear(x)
+    return apply_plan(
+        linear,
+        _call_stage_a(x, plan.act_mode, plan.layout, plan.group_size),
+        plan,
+        split_k=split_k,
+        swz_m=swz_m,
+    )
 
 
-# Below this many rows the Stage-A quantization pass costs more than the
-# faster GEMM saves. Measured on a 5120x8704 Q4 MLP block, the crossover sits
-# between 4 and 8 rows and the win is already 1.6x by 128. The default is set
-# well above the crossover rather than at it, so that decode and speculative
-# verify shapes -- which are latency-critical and only a handful of rows --
-# stay on the existing path even where a caller does not flag them.
-
-
-def _shape_eligible(x: mx.array, config: OqA8Config) -> bool:
+def _shape_eligible(
+    x: mx.array, config: OqA8Config, *, group_size: int = _GROUP_SIZE
+) -> bool:
     # Decode is out of scope for version 1; the kernel is built for
     # prefill and the tiles start at 32 rows.
     if x.ndim < 2 or x.dtype not in (mx.float16, mx.bfloat16):
         return False
     if x.shape[-2] <= 1 or x.shape[-2] < config.min_tokens:
         return False
-    return x.shape[-1] % _GROUP_SIZE == 0
+    return x.shape[-1] % group_size == 0
+
+
+def _shared_stage_group_size(plans: Sequence[OqA8Plan]) -> int:
+    """Use GS128 Stage A when all Q8 projections are GS128; otherwise GS64
+    (which cleanly feeds both GS64 and GS128 Q8 projections)."""
+    if all(p.bits == 8 and p.group_size == 128 for p in plans):
+        return 128
+    return _GROUP_SIZE
+
+
+def oq_a8_shared_projections(
+    linears: Sequence[Any],
+    x: mx.array,
+    *,
+    min_tokens: int | None = None,
+    split_k: int = 1,
+) -> list[mx.array] | None:
+    """Run multiple projections of the same ``x`` sharing ONE Stage A.
+
+    Returns ``None`` if the modules are not opted in, ``x`` is below the token
+    floor, or no projection can share Stage A cleanly. Mixed Q8 GS64 + GS128
+    projections share a single GS64 Stage A automatically.
+    """
+    if not linears:
+        return None
+    config = None
+    for lin in linears:
+        config = _config_for(lin)
+        if config is not None:
+            break
+    if config is None:
+        return None
+    if min_tokens is not None:
+        config = OqA8Config(min_tokens=int(min_tokens))
+
+    plans: list[OqA8Plan | None] = [classify_linear(lin) for lin in linears]
+    if any(p is None for p in plans):
+        return None
+    valid_plans: list[OqA8Plan] = [p for p in plans if p is not None]
+    policies = {(p.act_mode, p.layout) for p in valid_plans}
+    if len(policies) != 1:
+        return None
+    act_gs = _shared_stage_group_size(valid_plans)
+    req_gs = max(p.group_size for p in valid_plans)
+    if not _shape_eligible(x, config, group_size=req_gs):
+        return None
+
+    act_mode, layout = policies.pop()
+    shared = _call_stage_a(x, act_mode, layout, act_gs)
+    return [
+        apply_plan(lin, shared, plan, split_k=split_k)
+        for lin, plan in zip(linears, valid_plans)
+    ]
 
 
 def oq_a8_mlp(mlp: Any, x: mx.array, activation) -> mx.array | None:
@@ -376,7 +1090,7 @@ def oq_a8_mlp(mlp: Any, x: mx.array, activation) -> mx.array | None:
     the caller on its existing path.
     """
     config = _config_for(mlp)
-    if config is None or not _shape_eligible(x, config):
+    if config is None:
         return None
 
     gate, up, down = mlp.gate_proj, mlp.up_proj, mlp.down_proj
@@ -387,15 +1101,34 @@ def oq_a8_mlp(mlp: Any, x: mx.array, activation) -> mx.array | None:
         return None
     if (gate_plan.act_mode, gate_plan.layout) != (up_plan.act_mode, up_plan.layout):
         return None
+    req_gs = max(gate_plan.group_size, up_plan.group_size)
+    if not _shape_eligible(x, config, group_size=req_gs):
+        return None
 
-    shared = stage_a(x, gate_plan.act_mode, gate_plan.layout)
+    act_gs = _shared_stage_group_size((gate_plan, up_plan))
+    shared = _call_stage_a(x, gate_plan.act_mode, gate_plan.layout, act_gs)
     g = apply_plan(gate, shared, gate_plan)
     u = apply_plan(up, shared, up_plan)
+    # For Q8 GS128 MLPs (e.g. Qwen4 shared_expert), fuse SwiGLU + StageA directly
+    # to eliminate the intermediate BF16 activation round-trip and StageA launch.
+    if (
+        down_plan.bits == 8
+        and down_plan.group_size == 128
+        and g.dtype == u.dtype
+        and _shape_eligible(g, config, group_size=128)
+        and activation is _SWIGLU
+    ):
+        h_stage = oq_a8_swiglu_stage_a_fast(g, u, group_size=128)
+        return apply_plan(down, h_stage, down_plan)
     h = activation(g, u)
 
-    if not _shape_eligible(h, config):
+    if not _shape_eligible(h, config, group_size=down_plan.group_size):
         return down(h)
-    return apply_plan(down, stage_a(h, down_plan.act_mode, down_plan.layout), down_plan)
+    return apply_plan(
+        down,
+        _call_stage_a(h, down_plan.act_mode, down_plan.layout, down_plan.group_size),
+        down_plan,
+    )
 
 
 def oq_a8_gdn_projections(
@@ -405,12 +1138,13 @@ def oq_a8_gdn_projections(
 ) -> dict[str, mx.array] | None:
     """Linear-attention input projections sharing one Stage A.
 
-    qkv is Q4 while z/a/b may be Q5, and that mix is exactly the case the
-    shared activation is designed for. Returns None unless every
-    requested projection is eligible under one activation policy.
+    Supports mixed bit widths (Q4+Q5) as well as mixed Q8 GS64+GS128 blocks
+    (sharing one GS64 Stage A across qkv/z/a/b, or GS128 when all are GS128).
+    Returns None unless every requested projection is eligible under one
+    activation policy.
     """
     config = _config_for(gdn)
-    if config is None or not _shape_eligible(x, config):
+    if config is None:
         return None
 
     plans: dict[str, OqA8Plan] = {}
@@ -425,11 +1159,16 @@ def oq_a8_gdn_projections(
 
     policies = {(plan.act_mode, plan.layout) for plan in plans.values()}
     if len(policies) != 1:
-        # A split policy would need one Stage A per policy, which costs more
-        # than the mixed dispatch saves on the shapes measured here.
         return None
 
-    shared = stage_a(x, *policies.pop())
+    plan_list = list(plans.values())
+    req_gs = max(p.group_size for p in plan_list)
+    if not _shape_eligible(x, config, group_size=req_gs):
+        return None
+
+    act_gs = _shared_stage_group_size(plan_list)
+    act_mode, layout = policies.pop()
+    shared = _call_stage_a(x, act_mode, layout, act_gs)
     return {
         name: apply_plan(getattr(gdn, name), shared, plan)
         for name, plan in plans.items()
@@ -454,7 +1193,7 @@ _MLP_PATCHED = False
 _GDN_REGISTERED = False
 _MLP_TARGETS = (
     ("mlx_vlm.models.qwen3_5.language", "Qwen3_5MLP"),
-    ("mlx_vlm.models.qwen3_5_moe.language", "Qwen3_5MLP"),
+    ("mlx_vlm.models.qwen3_5_moe.language", "Qwen3_5MoeMLP"),
     ("mlx_lm.models.qwen3_5", "MLP"),
 )
 
@@ -527,19 +1266,17 @@ def _prefill_linear_backend(linear: Any, x: mx.array) -> mx.array | None:
     The MLP and the GDN input projections are intercepted upstream, where a
     single Stage A is shared between several matmuls. What reaches here is the
     projections that stand alone -- ``linear_attn.out_proj`` above all, which
-    is Q5 and per layer, and which otherwise runs on the W4A16 path on both
-    engines.
-
-    Both gates still apply, and the caller's is the binding one: the q4 linear
-    patch only offers this backend a projection it already decided to route,
-    behind its own longer prompt floor. The shape check here is what keeps a
-    direct caller honest.
+    is Q5 or Q8 GS128 and per layer, and which otherwise runs on A16.
     """
     config = _config_for(linear)
     plan = classify_linear(linear) if config is not None else None
-    if plan is None or not _shape_eligible(x, config):
+    if plan is None or not _shape_eligible(x, config, group_size=plan.group_size):
         return None
-    return apply_plan(linear, stage_a(x, plan.act_mode, plan.layout), plan)
+    return apply_plan(
+        linear,
+        _call_stage_a(x, plan.act_mode, plan.layout, plan.group_size),
+        plan,
+    )
 
 
 def _patch_mlp_class(module_name: str, class_name: str) -> bool:

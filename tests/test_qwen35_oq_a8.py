@@ -499,12 +499,109 @@ def test_output_width_that_does_not_tile_has_no_a8_plan(bits):
     assert dispatch.classify_linear(_quantized_linear(256, 64, bits)) is not None
 
 
-@pytest.mark.parametrize("bits", [4, 8])
-def test_group_size_128_is_not_claimed(bits):
+def test_group_size_128_is_not_claimed_for_q4():
     from omlx.patches import qwen35_oq_a8 as dispatch
 
-    linear = _quantized_linear(256, 128, bits, group_size=128)
+    linear = _quantized_linear(256, 128, 4, group_size=128)
     assert dispatch.classify_linear(linear) is None
+
+
+@requires_kernels
+def test_q8_group_size_128_and_n32_are_claimed():
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    plan_128 = dispatch.classify_linear(_quantized_linear(256, 128, 8, group_size=128))
+    assert plan_128 is not None
+    assert (plan_128.bits, plan_128.group_size, plan_128.kernel) == (8, 128, "q8a8_g128")
+
+    plan_n32 = dispatch.classify_linear(_quantized_linear(256, 32, 8, group_size=128))
+    assert plan_n32 is not None
+    assert (plan_n32.bits, plan_n32.group_size) == (8, 128)
+
+
+@requires_kernels
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16])
+@pytest.mark.parametrize("act_gs,w_gs", [(128, 128), (64, 128), (64, 64)])
+@pytest.mark.parametrize("n_out", [32, 128])
+@pytest.mark.parametrize("split_k", [1, 2])
+def test_q8_gs128_and_mixed_gs_match_quantized_matmul(dtype, act_gs, w_gs, n_out, split_k):
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    m, k = 130, 512
+    rng = np.random.default_rng(100 + act_gs + w_gs + n_out + split_k)
+    w = mx.array((rng.standard_normal((n_out, k)) * 0.05).astype(np.float32), dtype)
+    packed, scales, biases = mx.quantize(w, group_size=w_gs, bits=8, mode="affine")
+    x = mx.array((rng.standard_normal((1, m, k)) * 0.5).astype(np.float32), dtype)
+    mx.eval(packed, scales, biases, x)
+
+    qa, sa, ra = dispatch.oq_a8_stage_a_fast(x, group_size=act_gs)
+    got = dispatch.oq_a8_qmm_staged(
+        qa,
+        sa,
+        ra,
+        packed,
+        scales,
+        biases,
+        group_size=w_gs,
+        act_group_size=act_gs,
+        dtype=dtype,
+        split_k=split_k,
+    )
+    ref = mx.quantized_matmul(
+        x, packed, scales, biases, transpose=True, group_size=w_gs, bits=8, mode="affine"
+    )
+    mx.eval(got, ref)
+    assert got.shape == (1, m, n_out)
+    g = np.array(got.astype(mx.float32))
+    r = np.array(ref.astype(mx.float32))
+    assert np.isfinite(g).all()
+    rel = np.abs(g - r).max() / max(np.abs(r).max(), 1e-6)
+    assert rel < 0.05, f"Q8 ({act_gs},{w_gs},N={n_out},sk={split_k}) drifted rel={rel}"
+
+
+@requires_kernels
+def test_q8_stage_a_fast_is_bit_exact_to_natural():
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    fast = _kernels()
+    rng = np.random.default_rng(77)
+    x = mx.array((rng.standard_normal((2, 67, 512)) * 0.7).astype(np.float32), mx.bfloat16)
+    qa1, sa1, ra1 = dispatch.oq_a8_stage_a_fast(x, group_size=64)
+    qa0, sa0, ra0 = fast.oq_a8_stage_a_natural(x, 1)
+    mx.eval(qa1, sa1, ra1, qa0, sa0, ra0)
+    np.testing.assert_array_equal(np.array(qa1), np.array(qa0))
+    np.testing.assert_array_equal(np.array(ra1), np.array(ra0))
+    np.testing.assert_allclose(np.array(sa1), np.array(sa0), rtol=1e-6, atol=1e-8)
+
+
+@requires_kernels
+def test_q8_shared_projections_mixed_gs_shares_one_stage_a(monkeypatch):
+    from omlx.patches import qwen35_oq_a8 as dispatch
+
+    p_qkv = _opt_in(_quantized_linear(512, 256, 8, group_size=64))
+    p_z = _opt_in(_quantized_linear(512, 128, 8, group_size=128))
+    p_a = _opt_in(_quantized_linear(512, 32, 8, group_size=128))
+    x = mx.array(
+        (np.random.default_rng(19).standard_normal((1, 256, 512)) * 0.5).astype(np.float32),
+        mx.bfloat16,
+    )
+    calls = []
+    real_sa = dispatch.stage_a
+
+    def spy(inp, act_mode=0, layout=0, group_size=64):
+        calls.append(group_size)
+        return real_sa(inp, act_mode, layout, group_size)
+
+    monkeypatch.setattr(dispatch, "stage_a", spy)
+    outs = dispatch.oq_a8_shared_projections((p_qkv, p_z, p_a), x)
+    assert outs is not None and len(outs) == 3
+    assert calls == [64]
+    mx.eval(*outs)
+    for lin, got in zip((p_qkv, p_z, p_a), outs):
+        ref = np.array(lin(x).astype(mx.float32))
+        g = np.array(got.astype(mx.float32))
+        rel = np.abs(g - ref).max() / max(np.abs(ref).max(), 1e-6)
+        assert rel < 0.05
 
 
 def test_disabled_without_opt_in():

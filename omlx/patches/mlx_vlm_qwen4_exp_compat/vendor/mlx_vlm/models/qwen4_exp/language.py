@@ -2303,11 +2303,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """Project once, append both caches, and attend only to selected K/V."""
 
         batch, length, _ = x.shape
-        stacked = (
-            self._stacked_qkv_idx(x)
-            if target_verify and is_verify_armed() and not _row_exact_verify_armed()
-            else None
-        )
+        stacked = None
+        if target_verify:
+            if is_verify_armed() and not _row_exact_verify_armed():
+                stacked = self._stacked_qkv_idx(x)
+        else:
+            from omlx.patches.qwen35_oq_a8 import oq_a8_shared_projections
+
+            shared = oq_a8_shared_projections(
+                (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj),
+                x,
+            )
+            if shared is not None:
+                stacked = tuple(shared)
         if stacked is not None:
             q_proj_output, keys, values, projected_raw = stacked
         else:

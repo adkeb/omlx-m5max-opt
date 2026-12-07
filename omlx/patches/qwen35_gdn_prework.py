@@ -1416,14 +1416,98 @@ def _qwen4_prefill_eligible(module, inputs, mask, cache) -> bool:
     return _qwen4_gdn_geometry_ok(module) and module.conv1d.weight.dtype == inputs.dtype
 
 
+_QWEN4_PREFILL_NORM_GATE_SA128_SOURCE = r"""
+    constexpr int GS = 128;
+    const uint lane = thread_index_in_simdgroup;
+    const uint t = threadgroup_position_in_grid.y;
+    const uint h = threadgroup_position_in_grid.z;
+    const uint M = y_shape[1];
+    const size_t base = ((size_t)t * HV + h) * DV + lane * 4;
+    const device T* yp = y + base;
+    const device T* zp = z + base;
+    const device T* wp = norm_w + lane * 4;
+
+    const vec<T, 4> yv = *(const device vec<T, 4>*)yp;
+    const vec<T, 4> zv = *(const device vec<T, 4>*)zp;
+    const vec<T, 4> wv = *(const device vec<T, 4>*)wp;
+
+    float fy[4], fz[4], fw[4];
+    float ss = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        fy[i] = float(yv[i]);
+        fz[i] = float(zv[i]);
+        fw[i] = float(wv[i]);
+        ss = metal::fma(fy[i], fy[i], ss);
+    }
+    const float inv = metal::precise::rsqrt(simd_sum(ss) / float(DV) + float(eps));
+
+    float fv[4];
+    float amax = 0.0f;
+    for (int i = 0; i < 4; ++i) {
+        const T normed = wv[i] * T(fy[i] * inv);
+        const float zg = fz[i];
+        const float sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(zg)));
+        const float sig = zg < 0.0f ? sy : 1.0f - sy;
+        const float out_v = float(T(float(normed) * sig));
+        fv[i] = out_v;
+        amax = max(amax, fabs(out_v));
+    }
+    amax = simd_max(amax);
+    const float scale = (amax > 0.0f) ? (amax / 127.0f) : 0.0f;
+    const float inv_scale = (amax > 0.0f) ? (127.0f / amax) : 0.0f;
+    if (lane == 0) {
+        sa[(size_t)h * M + t] = scale;
+    }
+    vec<int8_t, 4> qv;
+    int lsum = 0;
+    for (int i = 0; i < 4; ++i) {
+        const int qi = int(clamp(rint(fv[i] * inv_scale), -127.0f, 127.0f));
+        qv[i] = int8_t(qi);
+        lsum += qi;
+    }
+    *(device vec<int8_t, 4>*)(qa + base) = qv;
+    const int gsum = simd_sum(lsum);
+    if (lane == 0) {
+        ra[(size_t)h * M + t] = short(gsum);
+    }
+"""
+
+_QWEN4_PREFILL_NORM_GATE_SA128_KERNEL = None
+
+
+def _qwen4_prefill_norm_gate_sa128_kernel():
+    global _QWEN4_PREFILL_NORM_GATE_SA128_KERNEL
+    if _QWEN4_PREFILL_NORM_GATE_SA128_KERNEL is None:
+        _QWEN4_PREFILL_NORM_GATE_SA128_KERNEL = mx.fast.metal_kernel(
+            name="omlx_qwen4_gdn_prefill_norm_gate_sa128",
+            input_names=["y", "z", "norm_w", "eps"],
+            output_names=["qa", "sa", "ra"],
+            source=_QWEN4_PREFILL_NORM_GATE_SA128_SOURCE,
+        )
+    return _QWEN4_PREFILL_NORM_GATE_SA128_KERNEL
+
+
 def _qwen4_prefill(module, inputs, cache):
     """Stock Qwen4 GDN prefill with the conv/L2 prework and norm-gate fused."""
     from mlx_vlm.models.qwen3_5 import language as q35
+    from .qwen35_oq_a8 import (
+        _config_for,
+        classify_linear,
+        oq_a8_gdn_projections,
+        oq_a8_qmm_staged,
+    )
 
     length = inputs.shape[1]
-    mixed_qkv = module.in_proj_qkv(inputs)
-    z = module.in_proj_z(inputs)
-    b, a = module._project_gates(inputs)
+    a8_in = oq_a8_gdn_projections(module, inputs)
+    if a8_in is not None:
+        mixed_qkv = a8_in["in_proj_qkv"]
+        z = a8_in["in_proj_z"]
+        b = a8_in["in_proj_b"]
+        a = a8_in["in_proj_a"]
+    else:
+        mixed_qkv = module.in_proj_qkv(inputs)
+        z = module.in_proj_z(inputs)
+        b, a = module._project_gates(inputs)
     conv_state = cache[0]
     if conv_state is None:
         conv_state = mx.zeros((1, 3, module.conv_dim), dtype=inputs.dtype)
@@ -1467,6 +1551,46 @@ def _qwen4_prefill(module, inputs, cache):
     if hasattr(cache, "advance"):
         cache.advance(length)
         q35._qwen3_5_advance_lengths_info(cache, length)
+    global _QWEN4_PREFILL_ENGAGED_LOGGED
+    if not _QWEN4_PREFILL_ENGAGED_LOGGED:
+        _QWEN4_PREFILL_ENGAGED_LOGGED = True
+        logger.info("Qwen4 fused GDN prefill prework and norm-gate engaged")
+    out_proj = module.out_proj
+    out_cfg = _config_for(out_proj)
+    out_plan = classify_linear(out_proj) if out_cfg is not None else None
+    if (
+        dv == 128
+        and out_plan is not None
+        and out_plan.bits == 8
+        and out_plan.group_size == 128
+        and length >= out_cfg.min_tokens
+        and out.dtype in (mx.float16, mx.bfloat16)
+        and out_proj.scales.dtype == out.dtype
+    ):
+        qa, sa, ra = _qwen4_prefill_norm_gate_sa128_kernel()(
+            inputs=[
+                out,
+                z,
+                module.norm.weight,
+                mx.array(module.norm.eps, dtype=mx.float32),
+            ],
+            template=[("T", out.dtype), ("HV", hv), ("DV", dv)],
+            grid=(32, length, hv),
+            threadgroup=(32, 1, 1),
+            output_shapes=[(1, length, hv * dv), (hv, length), (hv, length)],
+            output_dtypes=[mx.int8, mx.float32, mx.int16],
+        )
+        return oq_a8_qmm_staged(
+            qa,
+            sa,
+            ra,
+            out_proj.weight,
+            out_proj.scales,
+            out_proj.biases,
+            group_size=128,
+            act_group_size=128,
+            dtype=out.dtype,
+        )
     flat = norm_gate(
         inputs=[
             out,
@@ -1480,11 +1604,7 @@ def _qwen4_prefill(module, inputs, cache):
         output_shapes=[(1, length, hv * dv)],
         output_dtypes=[out.dtype],
     )[0]
-    global _QWEN4_PREFILL_ENGAGED_LOGGED
-    if not _QWEN4_PREFILL_ENGAGED_LOGGED:
-        _QWEN4_PREFILL_ENGAGED_LOGGED = True
-        logger.info("Qwen4 fused GDN prefill prework and norm-gate engaged")
-    return module.out_proj(flat)
+    return out_proj(flat)
 
 
 def _qwen4_norm_gate_kernel():
