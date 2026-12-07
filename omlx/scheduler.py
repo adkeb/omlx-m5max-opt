@@ -14708,53 +14708,157 @@ class Scheduler:
 
         step_now = time.monotonic()
         generated_at = time.perf_counter()
+        _boundary_block = (
+            self.config.paged_cache_block_size
+            if self.block_aware_cache is not None
+            and self.config.paged_cache_block_size > 0
+            else 0
+        )
+        _uid_to_rid = self.uid_to_request_id
+        _running = self.running
+        _marked_admission = False
+
+        # Hoist per-uid lookups across contiguous ragged responses for the same uid.
+        _cached_uid = None
+        _cached_rid = None
+        _cached_req = None
+        _cached_parser = None
+        _cached_detok = None
+        _cached_stop_strs = None
+        _cached_stop_state = None
+        _cached_think = None
+        _cached_has_stop_buf = False
+        _cached_needs_think = False
+        _cached_wants_lp = False
+        _cached_top_lp = 0
+        _cached_prompt_tokens = 0
+        _cached_cached_tokens = 0
+        _cached_bench_trace = False
+        _cached_bench_boundary = False
+        _cached_bench_bs = 0
+
         for response in responses:
-            request_id = self.uid_to_request_id.get(response.uid)
-            if request_id is None:
-                continue
-
-            if request_id in finished_ids:
-                continue
-
-            request = self.running.get(request_id)
-            if request is None:
-                continue
-
-            if isinstance(response, _VLMMTPResponse) and response.error is not None:
-                self._do_abort_request(request_id)
-                outputs.append(
-                    RequestOutput(
-                        request_id=request_id,
-                        finished=True,
-                        finish_reason="error",
-                        error=response.error,
+            resp_uid = response.uid
+            if resp_uid == _cached_uid and _cached_req is not None:
+                request_id = _cached_rid
+                if request_id in finished_ids:
+                    continue
+                request = _cached_req
+                if isinstance(response, _VLMMTPResponse) and response.error is not None:
+                    self._do_abort_request(request_id)
+                    outputs.append(
+                        RequestOutput(
+                            request_id=request_id,
+                            finished=True,
+                            finish_reason="error",
+                            error=response.error,
+                        )
                     )
+                    finished_ids.add(request_id)
+                    continue
+                parser_session = _cached_parser
+                detokenizer = _cached_detok
+                stop_strs = _cached_stop_strs
+                stop_state = _cached_stop_state
+                think = _cached_think
+                has_stop_buf = _cached_has_stop_buf
+                needs_think_prefix = _cached_needs_think
+                wants_lp = _cached_wants_lp
+                top_lp = _cached_top_lp
+                prompt_tokens = _cached_prompt_tokens
+                cached_tokens = _cached_cached_tokens
+                bench_trace = _cached_bench_trace
+                bench_boundary = _cached_bench_boundary
+                bench_bs = _cached_bench_bs
+            else:
+                request_id = _uid_to_rid.get(resp_uid)
+                if request_id is None:
+                    continue
+
+                if request_id in finished_ids:
+                    continue
+
+                request = _running.get(request_id)
+                if request is None:
+                    continue
+
+                if isinstance(response, _VLMMTPResponse) and response.error is not None:
+                    self._do_abort_request(request_id)
+                    outputs.append(
+                        RequestOutput(
+                            request_id=request_id,
+                            finished=True,
+                            finish_reason="error",
+                            error=response.error,
+                        )
+                    )
+                    finished_ids.add(request_id)
+                    continue
+
+                request.mark_decode_progress(step_now)
+                request.last_activity_at = step_now
+                if not _marked_admission:
+                    self._note_memory_admission_progress(step_now)
+                    _marked_admission = True
+
+                # Release VLM embeddings after first decode token (prefill is done)
+                if request.vlm_inputs_embeds is not None:
+                    request.vlm_inputs_embeds = None
+                    request.vlm_extra_kwargs = None
+
+                parser_session = self._get_output_parser_session(request_id)
+                detokenizer = (
+                    None
+                    if parser_session is not None
+                    else self._get_detokenizer(request_id)
                 )
-                finished_ids.add(request_id)
-                continue
+                stop_strs = request.sampling_params.stop or ()
+                stop_state = getattr(request, "_stop_output_state", None)
+                think = stop_state.think if stop_state is not None else None
+                has_stop_buf = stop_state is not None and bool(stop_state.strings)
+                needs_think_prefix = bool(getattr(request, "needs_think_prefix", False))
+                wants_lp = bool(request.sampling_params.logprobs)
+                top_lp = request.sampling_params.top_logprobs or 0
+                prompt_tokens = request.num_prompt_tokens
+                cached_tokens = max(
+                    0, request.cached_tokens - request.prefill_resumed_tokens
+                )
+                bench_trace = bool(getattr(request, "benchmark_trace", False))
+                bench_boundary = bool(
+                    getattr(request, "benchmark_boundary_enabled", False)
+                )
+                bench_bs = int(getattr(request, "benchmark_cache_block_size", 0) or 0)
 
-            request.mark_decode_progress(step_now)
-            request.last_activity_at = step_now
-            self._note_memory_admission_progress(step_now)
+                _cached_uid = resp_uid
+                _cached_rid = request_id
+                _cached_req = request
+                _cached_parser = parser_session
+                _cached_detok = detokenizer
+                _cached_stop_strs = stop_strs
+                _cached_stop_state = stop_state
+                _cached_think = think
+                _cached_has_stop_buf = has_stop_buf
+                _cached_needs_think = needs_think_prefix
+                _cached_wants_lp = wants_lp
+                _cached_top_lp = top_lp
+                _cached_prompt_tokens = prompt_tokens
+                _cached_cached_tokens = cached_tokens
+                _cached_bench_trace = bench_trace
+                _cached_bench_boundary = bench_boundary
+                _cached_bench_bs = bench_bs
+
             completion_tokens_before = request.num_output_tokens
-
-            # Release VLM embeddings after first decode token (prefill is done)
-            if request.vlm_inputs_embeds is not None:
-                request.vlm_inputs_embeds = None
-                request.vlm_extra_kwargs = None
 
             # Check finish reason first - don't include EOS token in output
             # (following mlx-lm's batch_generate behavior)
-            is_stop = response.finish_reason == "stop"
-            is_length = response.finish_reason == "length"
-            is_finished = response.finish_reason is not None
+            finish_reason = response.finish_reason
+            is_stop = finish_reason == "stop"
+            is_length = finish_reason == "length"
+            is_finished = finish_reason is not None
 
             # Only append token if not stopping due to EOS token
             new_text = ""
             stop_prefix_chars = None
-
-            # Check if this request uses a protocol-specific output parser
-            parser_session = self._get_output_parser_session(request_id)
 
             if parser_session is not None and not is_stop:
                 parser_result = parser_session.process_token(response.token)
@@ -14786,7 +14890,6 @@ class Scheduler:
                 request.append_output_token(response.token)
 
                 # Decode the new token using streaming detokenizer for proper UTF-8 handling
-                detokenizer = self._get_detokenizer(request_id)
                 if detokenizer is not None:
                     detokenizer.add_token(response.token)
                     new_text = detokenizer.last_segment
@@ -14797,9 +14900,6 @@ class Scheduler:
             # Match the emitted text for parser and ordinary decode paths.
             # Pending chunks retain prefixes even when contextual BPE tokens
             # differ from the standalone stop encoding.
-            stop_strs = request.sampling_params.stop or []
-            stop_state = getattr(request, "_stop_output_state", None)
-            think = stop_state.think if stop_state is not None else None
             # Stop strings skip the leading think block, including the token
             # that closes it (#3943).
             in_reasoning = False
@@ -14814,7 +14914,7 @@ class Scheduler:
                     in_reasoning = think.in_thinking
             if stop_strs and not in_reasoning and (not is_stop or new_text):
                 if parser_session is not None:
-                    state = getattr(request, "_stop_output_state", None)
+                    state = stop_state
                     pending_text = (
                         "".join(chunk.new_text for _, chunk in state.pending)
                         if state is not None
@@ -14844,7 +14944,7 @@ class Scheduler:
             # Prepend <think> tag for first chunk if this is a reasoning model.
             # Protocol parsers may expose a normalized prefix when their prompt
             # uses a model-specific open-think marker (e.g. MiniMax <mm:think>).
-            if getattr(request, "needs_think_prefix", False):
+            if needs_think_prefix:
                 if not getattr(request, "think_prefix_sent", False):
                     if parser_session is None:
                         think_tag = getattr(self.tokenizer, "think_start", "<think>")
@@ -14863,18 +14963,15 @@ class Scheduler:
             # drop it so large MLX arrays do not pile up during streaming.
             token_logprobs = None
             if getattr(response, "logprobs", None) is not None:
-                if request.sampling_params.logprobs and not is_stop:
-                    token_logprobs = [
-                        self._token_logprob(
-                            response, request.sampling_params.top_logprobs or 0
-                        )
-                    ]
+                if wants_lp and not is_stop:
+                    token_logprobs = [self._token_logprob(response, top_lp)]
                 response.logprobs = None
 
             # Create output
+            completion_tokens_after = request.num_output_tokens
             output_generated_at = (
                 generated_at
-                if request.num_output_tokens > completion_tokens_before
+                if completion_tokens_after > completion_tokens_before
                 else None
             )
             output = RequestOutput(
@@ -14884,33 +14981,31 @@ class Scheduler:
                 logprobs=token_logprobs,
                 # Only the terminal chunk's cumulative ids are read.
                 output_token_ids=list(request.output_token_ids) if is_finished else [],
-                prompt_tokens=request.num_prompt_tokens,
-                completion_tokens=request.num_output_tokens,
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens_after,
                 generated_at=output_generated_at,
                 generated_until=output_generated_at,
-                cached_tokens=max(
-                    0, request.cached_tokens - request.prefill_resumed_tokens
-                ),
+                cached_tokens=cached_tokens,
                 benchmark_prefill_chunks=(
                     list(getattr(request, "benchmark_prefill_chunks", []))
-                    if getattr(request, "benchmark_trace", False)
+                    if bench_trace
                     else []
                 ),
                 benchmark_requested_steps=(
                     list(getattr(request, "benchmark_requested_steps", []))
-                    if getattr(request, "benchmark_trace", False)
+                    if bench_trace
                     else []
                 ),
-                benchmark_boundary_enabled=bool(
-                    getattr(request, "benchmark_boundary_enabled", False)
-                ),
-                benchmark_cache_block_size=int(
-                    getattr(request, "benchmark_cache_block_size", 0) or 0
-                ),
+                benchmark_boundary_enabled=bench_boundary,
+                benchmark_cache_block_size=bench_bs,
             )
 
-            if not is_finished:
-                self._maybe_capture_boundary_snapshot(request, response.uid)
+            if (
+                not is_finished
+                and _boundary_block > 0
+                and (prompt_tokens + completion_tokens_after) % _boundary_block == 0
+            ):
+                self._maybe_capture_boundary_snapshot(request, resp_uid)
 
             # Handle finished requests
             if is_finished:
@@ -15082,11 +15177,14 @@ class Scheduler:
                     5, "Request %s generated text:\n%s", request_id, output.output_text
                 )
 
-            outputs.extend(
-                self._buffer_stop_sequence_output(
-                    request, response, output, stop_prefix_chars
+            if has_stop_buf:
+                outputs.extend(
+                    self._buffer_stop_sequence_output(
+                        request, response, output, stop_prefix_chars
+                    )
                 )
-            )
+            else:
+                outputs.append(output)
 
         return outputs, finished_ids
 
@@ -16491,6 +16589,18 @@ class Scheduler:
                     self.moe_offload_restore(lambda: Scheduler._clear_cache(self))
                 _t_decode_start = time.perf_counter()
                 if self.batch_generator is not None:
+                    if (
+                        len(self.running) == 1
+                        and self._output_parser_factory is None
+                        and not self._output_parser_sessions
+                    ):
+                        _sole_req = next(iter(self.running.values()))
+                        _sp = getattr(_sole_req, "sampling_params", None)
+                        self.batch_generator._omlx_singleton_emit_all = not (
+                            _sp is not None and _sp.stop
+                        )
+                    else:
+                        self.batch_generator._omlx_singleton_emit_all = False
                     responses = list(self.batch_generator.next_generated())
                 else:
                     responses = []
@@ -16515,9 +16625,14 @@ class Scheduler:
                     # tokens. MiniMax-M3 has one lazy cache-update chain per
                     # layer; evaluating the cache state periodically cuts those
                     # references before Metal's resource-count limit is hit.
+                    # Count forward steps (bounded by active rows), not
+                    # ragged speculative tokens emitted from a single forward,
+                    # so multi-token MTP emits don't trigger redundant
+                    # synchronous mx.eval(*cache) stalls mid-decode.
+                    _kv_eval_delta = min(len(responses), max(len(self.running), 1))
                     self._tokens_since_kv_cache_eval = getattr(
                         self, "_tokens_since_kv_cache_eval", 0
-                    ) + len(responses)
+                    ) + _kv_eval_delta
                     kv_eval_interval = self._decode_eval_kv_cache_interval
                     if (
                         kv_eval_interval > 0

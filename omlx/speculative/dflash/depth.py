@@ -181,7 +181,12 @@ class DraftDepthController:
             for j in range(min(k, accepted + 1, self.max_depth)):
                 self._label(j, j < accepted)
             if accepted == k < n_drafts:
-                nxt = int(drafts[k].item()) if hasattr(drafts, "shape") else int(drafts[k])
+                # Never slice an evaluated mx.array before .item(): drafts[k]
+                # enqueues a lazy Slice kernel behind an in-flight async
+                # _predraft command buffer and stalls the host for ~1-1.6ms.
+                # tolist() on the already-evaluated 1D array reads directly
+                # from unified memory with zero Metal submission.
+                nxt = int(drafts.tolist()[k]) if hasattr(drafts, "tolist") else int(drafts[k])
                 full = nxt == emitted
                 if k < self.max_depth:
                     self._label(k, full)

@@ -359,6 +359,9 @@ def apply() -> bool:
                 gen_batch._omlx_mtp_activation_safe = (
                     _batch_generator_allows_mtp_activation(self)
                 )
+                gen_batch._omlx_singleton_emit_all = bool(
+                    getattr(self, "_omlx_singleton_emit_all", False)
+                )
             if (
                 _generation_batch_has_active_mtp(gen_batch)
                 and not _singleton_mtp_handoff_ready(gen_batch)
@@ -417,6 +420,22 @@ def _model_has_mtp_module(model: Any) -> bool:
     return sync is not None and not sync.is_leader
 
 
+def _static_attr(obj: Any, name: str) -> Any:
+    """Fast equivalent of inspect.getattr_static(obj, name, None) without
+    triggering dynamic __getattr__ on mocks or adapters."""
+    try:
+        inst_dict = object.__getattribute__(obj, "__dict__")
+        if name in inst_dict:
+            return inst_dict[name]
+    except AttributeError:
+        pass
+    for cls in type(obj).__mro__:
+        cls_dict = cls.__dict__
+        if name in cls_dict:
+            return cls_dict[name]
+    return None
+
+
 def _cluster_mtp(model: Any) -> Optional[Any]:
     """The cluster rank's Lightning MTP decision channel, if it serves in one.
 
@@ -426,7 +445,7 @@ def _cluster_mtp(model: Any) -> Optional[Any]:
     for host in (model, getattr(model, "language_model", None)):
         if host is None:
             continue
-        sync = inspect.getattr_static(host, "_omlx_cluster_mtp", None)
+        sync = _static_attr(host, "_omlx_cluster_mtp")
         if sync is not None:
             return sync
     return None
@@ -464,7 +483,7 @@ def _drafter_for(model: Any) -> Optional[Any]:
     for candidate in candidates:
         # Only an attribute attach_drafter actually set counts; a dynamic
         # __getattr__ (mocks, adapters) must not look like a drafter.
-        drafter = inspect.getattr_static(candidate, "_omlx_drafter", None)
+        drafter = _static_attr(candidate, "_omlx_drafter")
         if drafter is not None:
             return drafter
     return None
@@ -4232,31 +4251,47 @@ def _handoff_mtp_for_late_join(gen_batch: Any, state: _MtpState) -> bool:
 
 
 def _mtp_next(gen_batch: Any, state: _MtpState) -> Any:
-    """Emit one token; run a verify cycle if the queue is empty."""
-    if state.queue:
+    """Emit one token (or drain the cycle queue when singleton ragged emit
+    is opted in); run a verify cycle if the queue is empty."""
+    emit_all = bool(getattr(gen_batch, "_omlx_singleton_emit_all", False))
+    ran_cycle = not state.queue
+    if ran_cycle:
+        # Another request's prefill may have cleared the shared adapter state.
+        _set_singleton_mrope_delta(gen_batch)
+        _run_verify_cycle(gen_batch, state)
+        if not state.queue:
+            # Verify cycle should always populate the queue with at least the
+            # rejected-verify token; if it didn't, fall back to the standard
+            # step rather than yield an undefined response.
+            raise _MtpStepFallback("verify cycle produced no emit tokens")
+
+    if not emit_all or len(state.queue) == 1:
         token_id, logprobs_1d, source = state.queue.popleft()
         _bump_emit_stat(state, source)
-        return _emit_response(gen_batch, token_id, logprobs_1d, state.stats)
+        result = _emit_response(gen_batch, token_id, logprobs_1d, state.stats)
+    else:
+        align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
+        result = []
+        while state.queue:
+            token_id, logprobs_1d, source = state.queue.popleft()
+            _bump_emit_stat(state, source)
+            emitted = _emit_response(gen_batch, token_id, logprobs_1d, state.stats)
+            result.extend(emitted)
+            if emitted[0].finish_reason is not None:
+                break
+            # Yield immediately at a cache-block boundary so the scheduler can
+            # extract the boundary snapshot before a later token calls filter([]).
+            if align > 0 and len(gen_batch.tokens[0]) % align == 0:
+                break
 
-    # Another request's prefill may have cleared the shared adapter state.
-    _set_singleton_mrope_delta(gen_batch)
-    _run_verify_cycle(gen_batch, state)
-    if not state.queue:
-        # Verify cycle should always populate the queue with at least the
-        # rejected-verify token; if it didn't, fall back to the standard
-        # step rather than yield an undefined response.
-        raise _MtpStepFallback("verify cycle produced no emit tokens")
-
-    token_id, logprobs_1d, source = state.queue.popleft()
-    _bump_emit_stat(state, source)
-    result = _emit_response(gen_batch, token_id, logprobs_1d, state.stats)
     if (
-        state.chain
+        (ran_cycle or emit_all)
+        and state.chain
         and state.controller is not None
         and _cluster_mtp(gen_batch.model) is None
         and state.controller.should_exit()
         and not state.queue
-        and result[0].finish_reason is None
+        and result[-1].finish_reason is None
     ):
         # Record the emitted token before a handoff can rebuild its history.
         _park_mtp_to_standard(gen_batch, state)
@@ -5063,7 +5098,15 @@ def _run_verify_cycle_chain(
         _restore_snapshotable(verify_procs, row_snaps[m])
     if deferred_procs:
         # Rows 0..m consumed next_main and the m accepted drafts.
-        emitted_ids = [int(state.next_main.reshape(-1)[0].item())]
+        # Avoid lazy reshape/slice .item() behind in-flight async _predraft.
+        next_main_val = (
+            state.next_main.tolist()
+            if hasattr(state.next_main, "tolist")
+            else state.next_main
+        )
+        while isinstance(next_main_val, list):
+            next_main_val = next_main_val[0]
+        emitted_ids = [int(next_main_val)]
         emitted_ids += [int(d) for d in draft_ids[:m]]
         _advance_processors(deferred_procs, rows_from, emitted_ids)
 

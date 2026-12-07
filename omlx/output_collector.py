@@ -46,29 +46,95 @@ class RequestOutputCollector:
             aggregate: If True, merge outputs when producer gets ahead.
                        This prevents buffer explosion under load.
         """
-        self.output: Optional[RequestOutput] = None
+        self._output: Optional[RequestOutput] = None
+        self._pending: List[RequestOutput] = []
         self.ready = asyncio.Event()
         self.aggregate = aggregate
         self._is_waiting = False
+
+    def _flush_pending(self) -> Optional[RequestOutput]:
+        pending = self._pending
+        if not pending:
+            return self._output
+        if self._output is None and len(pending) == 1:
+            self._output = pending[0]
+            pending.clear()
+            return self._output
+        items = [self._output, *pending] if self._output is not None else list(pending)
+        pending.clear()
+        if len(items) == 2:
+            self._output = self._merge_outputs(items[0], items[1])
+            return self._output
+        merged_token_ids: List[int] = []
+        text_parts: List[str] = []
+        gen_at = None
+        gen_until = None
+        merged_logprobs = None
+        err = None
+        err_code = None
+        err_meta = None
+        for item in items:
+            if item.new_token_ids:
+                merged_token_ids.extend(item.new_token_ids)
+            if item.new_text:
+                text_parts.append(item.new_text)
+            if gen_at is None and item.generated_at is not None:
+                gen_at = item.generated_at
+            if item.generated_until is not None:
+                gen_until = item.generated_until
+            if item.logprobs:
+                if merged_logprobs is None:
+                    merged_logprobs = list(item.logprobs)
+                else:
+                    merged_logprobs.extend(item.logprobs)
+            if item.error:
+                err = item.error
+            if item.error_code:
+                err_code = item.error_code
+            if item.error_metadata:
+                err_meta = item.error_metadata
+        last = items[-1]
+        self._output = replace(
+            last,
+            new_token_ids=merged_token_ids,
+            new_text="".join(text_parts),
+            generated_at=gen_at,
+            generated_until=gen_until,
+            logprobs=merged_logprobs,
+            error=err,
+            error_code=err_code,
+            error_metadata=err_meta,
+        )
+        return self._output
+
+    @property
+    def output(self) -> Optional[RequestOutput]:
+        if self._pending:
+            return self._flush_pending()
+        return self._output
+
+    @output.setter
+    def output(self, value: Optional[RequestOutput]) -> None:
+        self._pending.clear()
+        self._output = value
 
     def put(self, output: RequestOutput) -> None:
         """
         Put an output into the collector (non-blocking).
 
         If aggregation is enabled and an output already exists,
-        the new output is merged with the existing one.
+        the new output is queued and merged in O(N) on read.
 
         Args:
             output: The RequestOutput to store
         """
-        if self.output is None:
-            self.output = output
-        elif self.aggregate:
-            # Merge: combine tokens when producer is ahead
-            self.output = self._merge_outputs(self.output, output)
+        if not self.aggregate:
+            self._pending.clear()
+            self._output = output
+        elif self._output is None and not self._pending:
+            self._output = output
         else:
-            # Replace: just use the new output
-            self.output = output
+            self._pending.append(output)
         self.ready.set()
 
     def get_nowait(self) -> Optional[RequestOutput]:
@@ -81,9 +147,12 @@ class RequestOutputCollector:
         Returns:
             The output if available, None otherwise
         """
-        output = self.output
+        if self._pending:
+            output = self._flush_pending()
+        else:
+            output = self._output
         if output is not None:
-            self.output = None
+            self._output = None
             self.ready.clear()
         return output
 
@@ -103,7 +172,7 @@ class RequestOutputCollector:
             self._is_waiting = True
             RequestOutputCollector._waiting_consumers += 1
         try:
-            while self.output is None:
+            while self._output is None and not self._pending:
                 await self.ready.wait()
             output = self.get_nowait()
             # This should never be None after wait, but satisfy type checker
