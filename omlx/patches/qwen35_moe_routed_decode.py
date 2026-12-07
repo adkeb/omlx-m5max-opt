@@ -98,6 +98,7 @@ from .qwen35_moe_router import (
     softmax_topk_row,
     softmax_topk_rows,
 )
+from .qwen35_moe_splitk_nax import routed_splitk_nax
 from .qwen35_verify_qmm import _is_armed as is_verify_armed
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import quantized_linear as row_exact_linear
@@ -1297,6 +1298,15 @@ def _ensure_verify_window_patch(cls) -> None:
     def verify_window(self, feed_forward, x):
         armed = is_row_exact_armed() or is_verify_armed()
         if armed and isinstance(feed_forward, cls):
+            if (
+                not _DISABLED
+                and not _WINDOW_DISABLED
+                and is_verify_armed()
+                and not is_row_exact_armed()
+            ):
+                y_sk = routed_splitk_nax(feed_forward, x)
+                if y_sk is not None:
+                    return y_sk
             y = routed_verify_window(feed_forward, x)
             if y is not None:
                 return y.reshape(x.shape)
@@ -1338,12 +1348,20 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
     def patched_call(self, x):
         global _DISABLED, _PROVEN
         plan = routed_decode_plan(self, x)
-        if plan is None and x.ndim == 3 and x.shape[1] == 1 and x.shape[0] > 1:
-            # Batched one-token decode: every row runs the one-token
-            # arithmetic of its own stream in the window launches.
-            y = routed_verify_window(self, x)
-            if y is not None:
-                return y.reshape(x.shape)
+        if plan is None and not _DISABLED and x.ndim == 3:
+            if x.shape[1] == 1 and x.shape[0] > 1:
+                # Batched one-token decode: keep bit-exact window for <= WINDOW_MAX_ROWS,
+                # and use Split-K NAX above that.
+                y = routed_verify_window(self, x)
+                if y is not None:
+                    return y.reshape(x.shape)
+                y_sk = routed_splitk_nax(self, x)
+                if y_sk is not None:
+                    return y_sk
+            elif x.shape[1] > 1:
+                y_sk = routed_splitk_nax(self, x)
+                if y_sk is not None:
+                    return y_sk
         if plan is None or not router_eligible(x, self.num_experts):
             return orig_call(self, x)
         shared = shared_gate = None
