@@ -98,7 +98,7 @@ from .qwen35_moe_router import (
     softmax_topk_row,
     softmax_topk_rows,
 )
-from .qwen35_moe_splitk_nax import routed_splitk_nax
+from .qwen35_moe_splitk_nax import routed_grouped_gate_up_logits, routed_splitk_nax
 from .qwen35_verify_qmm import _is_armed as is_verify_armed
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import quantized_linear as row_exact_linear
@@ -596,8 +596,9 @@ _DOWN_WINDOW_HEAD = r"""
     const uint3 tid = threadgroup_position_in_grid;
     const uint simd_gid = simdgroup_index_in_threadgroup;
     const uint simd_lid = thread_index_in_simdgroup;
-    const int window_row = int(tid.y) % M;
-    const int out_row = int(tid.y) / M * RPS;
+    const int M_RT = int(scores_shape[0]);
+    const int window_row = int(tid.y) % M_RT;
+    const int out_row = int(tid.y) / M_RT * RPS;
     const int slot = int(simd_gid);
     threadgroup T part[NPART * RPS];
     float result[RPS];
@@ -1191,7 +1192,7 @@ def _window_down(plan: _Plan, h, indices, scores):
     rps = _down_rows(rows)
     return plan.window_down_kernel(
         inputs=[h, *plan.down_operands, *plan.shared_down_operands, indices, scores],
-        template=plan.down_template + [("RPS", rps), ("M", rows)],
+        template=plan.down_template + [("RPS", rps)],
         grid=(32, plan.down_threadgroup[1] * plan.hidden // rps * rows, 1),
         threadgroup=plan.down_threadgroup,
         output_shapes=[(rows, plan.hidden)],
@@ -1258,14 +1259,23 @@ def routed_verify_window(block, x):
     else:
         # Stock quantized_matmul changes kernels with the row count.
         logits = row_exact_linear(gate, x)
-    folded = _topk_folds(plan, logits)
-    if not folded:
-        routing = softmax_topk_rows(logits, plan.top_k, WINDOW_MAX_ROWS)
-        if routing is None:
-            routing = fused_router_topk(mx.softmax(logits, axis=-1, precise=True), plan.top_k)
-        inds, scores = routing
+    grouped = (
+        routed_grouped_gate_up_logits(block, x, logits)
+        if rows > 1 and softmax_topk_eligible(logits, WINDOW_MAX_ROWS)
+        else None
+    )
+    if grouped is None:
+        folded = _topk_folds(plan, logits)
+        if not folded:
+            routing = softmax_topk_rows(logits, plan.top_k, WINDOW_MAX_ROWS)
+            if routing is None:
+                routing = fused_router_topk(mx.softmax(logits, axis=-1, precise=True), plan.top_k)
+            inds, scores = routing
     try:
-        if folded:
+        if grouped is not None:
+            h, inds, scores = grouped
+            y = _window_down(plan, h, inds, scores)
+        elif folded:
             y = (routed_decode_logits if rows == 1 else routed_window_logits)(plan, x, logits)
         elif rows == 1:
             y = routed_decode(plan, x, inds, scores)

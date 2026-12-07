@@ -1,40 +1,23 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Split-K direct-register NAX fused MoE for 8-bit affine Qwen3.5/Qwen4 models.
+"""Split-K direct-register NAX & bit-exact grouped MoE for 8-bit affine Qwen3.5/Qwen4.
 
-For 10..512 non-row-exact tokens (MTP/DFlash/ContextCopy verify windows and
-medium prefill chunks) on M5+ GPUs, both existing paths leave 30-45% of DRAM
-bandwidth on the table on 8-bit affine experts:
+Two complementary fused paths eliminate DRAM weight amplification across the
+full verify and prefill width spectrum on 8-bit affine Qwen MoE blocks:
 
-- ``routed_verify_window`` (M <= 16) spawns M independent 1-row matvecs,
-  re-reading shared experts M times and repeated routed experts once per token
-  (up to 1.95x duplicate DRAM weight traffic at M = 16).
-- ``m5_gather_qmm_nax`` (M >= 32) stages 64x64 dequantized weight tiles into
-  18 KB double-buffered threadgroup memory with 2 barriers per K step and
-  BM = 64 tiles, stalling at ~55-60% STREAM when 55-74% of active experts
-  receive <= 4 rows.
-
-This module replaces the full MoE block after the router linear with 4-5
-launches (down from ~25):
-
-1. Fused ``softmax_topk_group`` (M <= 32, 1 threadgroup) or
-   ``softmax_topk_rows_any`` + ``group_experts`` (M > 32): reproduces MLX's
-   precise softmax + top-k tie-breaking and packs active experts into
-   <= 16-row tiles (``uint4(expert, pair_start, count, 0)``) and ``pair_list``
-   with zero host syncs and no ``argsort`` / ``tile_scan``.
-2. ``sk_gate_up``: Split-K (S = 4 or 8 simdgroups) direct-register 128-bit
-   ``uint4`` A16 NAX ``16x32x16`` matmul with paired Gate+Up SwiGLU epilogue,
-   folding ``shared_expert`` (gate+up+SwiGLU) and ``shared_expert_gate``.
-   All S simdgroups read contiguous ``S * 64``-byte DRAM slices along K in
-   lockstep with zero threadgroup weight staging and a binary-tree reduction
-   using only ``(S / 2) * 16 * 32`` floats of threadgroup memory.
-3. ``sk_down``: same Split-K direct-register ``uint4`` A16 NAX kernel for
-   routed ``down_proj`` and folded ``shared_expert.down_proj``.
-4. ``combine_v4``: vectorized ``vec<T, 4>`` score-weighted routed reduction
-   plus ``sigmoid(shared_gate) * shared_down``.
-
-Stacked expert weights are bound via offset-0 one-expert views (``_expert_view``)
-while pinning the backing arrays in the cached per-module plan, avoiding MLX's
-50 MB command-buffer size-cap commits.
+- ``routed_grouped_gate_up_logits`` (``M = 5..16``, pure SIMD Metal, **bit-exact**):
+  Replaces per-row ``window_gate_up`` + ``softmax_topk_rows`` with 2 launches
+  (``topk_group_small`` -> ``eg_gate_up_exact``) writing directly into
+  ``qwen35_moe_routed_decode``'s packed ``[M, TOPK * NI + NI + 1]`` layout for
+  ``_window_down``. Uses MLX's exact 8-bit ``qmv_fast`` (``BLOCK_SIZE = 256``)
+  arithmetic while reading each unique routed expert and the shared expert ONCE
+  across up to 8 tokens per pass, with runtime ``M`` so every shader compiles
+  once (zero live JIT storms). Bit-identical (0-ULP) to single-token
+  ``routed_decode`` for both ``row_exact=True`` and ``False``.
+- ``routed_splitk_nax`` (``M = 11..512``, M5+ NAX, non-row-exact):
+  Replaces both ``routed_verify_window`` and ``m5_gather_qmm_nax`` with 4-5
+  launches using Split-K direct-register 128-bit ``uint4`` A16 NAX ``16x32x16``
+  tiles, runtime ``M`` (zero JIT storms), and offset-0 ``_expert_view`` slices
+  to avoid MLX's 50 MB command-buffer commit cap.
 """
 
 from __future__ import annotations
@@ -55,18 +38,24 @@ from .qwen35_moe_router import TOPK_HEADER
 
 logger = logging.getLogger(__name__)
 
-# Row count window where Split-K BM=16 NAX strictly beats both per-row verify
-# windows (M <= 5 stays row-exact bit-identical; M = 6..9 keeps routed_window)
-# and BM=64-128 prefill NAX (M > 512).
-MIN_ROWS = 10
+# Row count window where Split-K BM=16 NAX strictly beats both bit-exact
+# grouped verify windows (M = 5..10 uses routed_grouped_gate_up_logits +
+# _window_down; M = 1..4 uses routed_decode / routed_window) and BM=64-128
+# prefill NAX (M > 512).
+MIN_ROWS = 11
 MAX_ROWS = 512
+GROUPED_MIN_ROWS = 5
+GROUPED_MAX_ROWS = 16
 _TOP_KS = (8, 10)
 _GROUP_SIZES = (64, 128)
 _MAX_EXPERTS = 512
 _BM = 16
+_EG_NSG = 4
 
 _DISABLED = False
 _PROVEN = False
+_GROUPED_DISABLED = False
+_GROUPED_PROVEN = False
 
 
 # ---------------------------------------------------------------------------
@@ -668,6 +657,363 @@ _COMB_V4_SRC = r"""
     *((device vec<T, 4>*)(y + size_t(m) * N_OUT) + h4) = vec<T, 4>(out4);
 """
 
+# ---------------------------------------------------------------------------
+# Bit-exact expert-grouped gate+up for verify windows (M = 5..16, pure SIMD)
+# ---------------------------------------------------------------------------
+# Reproduces MLX's 8-bit qmv_fast (BLOCK_SIZE=256) and qwen35_moe_routed_decode
+# SwiGLU bit-for-bit (0-ULP / array_equal) into the packed [M, TOPK*NI + NI + 1]
+# layout consumed by qwen35_moe_routed_decode._window_down, reading each unique
+# routed expert and the shared expert ONCE across up to 8 tokens per pass, with
+# runtime M so every shader compiles once.
+
+_TOPK_GROUP_SMALL_SRC = r"""
+    const uint tid = thread_position_in_threadgroup.x;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr uint NE_U = uint(NE);
+    constexpr uint E_SG = NE_U / 32u;
+    const uint M_U = uint(logits_shape[0]);
+    const uint n_pairs = M_U * uint(TOPK);
+    const uint max_tiles = min(NE_U, n_pairs);
+
+    threadgroup atomic_uint counts[NE];
+    threadgroup uint sel_exps[16 * TOPK];
+    threadgroup uint simd_tot[16];
+    threadgroup uint simd_tiles[16];
+
+    if (tid < NE_U) {
+      atomic_store_explicit(&counts[tid], 0u, memory_order_relaxed);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    for (uint row = sg; row < M_U; row += uint(N_SG)) {
+      omlx_sk_topk_helper<T, NE, TOPK>::run(
+          logits + row * NE_U,
+          lane,
+          sel_exps + row * uint(TOPK),
+          scores + row * uint(TOPK),
+          counts);
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < NE_U) {
+      const uint cnt = atomic_load_explicit(&counts[tid], memory_order_relaxed);
+      const uint nt = cnt > 0u ? 1u : 0u;
+      const uint tot_p = simd_sum(cnt);
+      const uint tot_t = simd_sum(nt);
+      if (lane == 0u) {
+        simd_tot[sg] = tot_p;
+        simd_tiles[sg] = tot_t;
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    if (tid < NE_U) {
+      const uint cnt = atomic_load_explicit(&counts[tid], memory_order_relaxed);
+      const uint nt = cnt > 0u ? 1u : 0u;
+      const uint loc_p = simd_prefix_exclusive_sum(cnt);
+      const uint loc_t = simd_prefix_exclusive_sum(nt);
+      uint pref_p = 0u;
+      uint pref_t = 0u;
+      uint all_t = 0u;
+      for (uint s = 0u; s < E_SG; ++s) {
+        if (s < sg) {
+          pref_p += simd_tot[s];
+          pref_t += simd_tiles[s];
+        }
+        all_t += simd_tiles[s];
+      }
+      const uint p_start = pref_p + loc_p;
+      const uint t_start = pref_t + loc_t;
+      atomic_store_explicit(&counts[tid], p_start, memory_order_relaxed);
+      if (nt > 0u && t_start < max_tiles) {
+        *((device uint4*)tiles + t_start) = uint4(tid, p_start, cnt, 0u);
+      }
+      if (tid == 0u) {
+        tile_count[0] = min(all_t, max_tiles);
+      }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const uint tg_sz = uint(N_SG * 32);
+    for (uint p = tid; p < n_pairs; p += tg_sz) {
+      const uint e = sel_exps[p];
+      indices[p] = e;
+      if (e < NE_U) {
+        const uint pos = atomic_fetch_add_explicit(&counts[e], 1u, memory_order_relaxed);
+        pair_list[pos] = p;
+      }
+    }
+"""
+
+_EG_EXACT_HEADER = r"""
+using namespace metal;
+
+template <typename U>
+inline U omlx_eg_sigmoid(U x) {
+  auto y = 1 / (1 + metal::precise::exp(metal::abs(x)));
+  return (x < 0) ? y : 1 - y;
+}
+
+template <typename T>
+inline T omlx_eg_swiglu(float gf, float uf) {
+  const T g = static_cast<T>(gf);
+  const T u = static_cast<T>(uf);
+  const T t = g * omlx_eg_sigmoid<T>(g);
+  return t * u;
+}
+
+inline float omlx_eg_qdot8_exact(
+    uint2 w2,
+    const thread float* xt,
+    float scale,
+    float bias,
+    float xsum) {
+  const uchar4 w0 = as_type<uchar4>(w2.x);
+  const uchar4 w1 = as_type<uchar4>(w2.y);
+  float accum = 0.0f;
+  accum += xt[0] * w0.x;
+  accum += xt[1] * w0.y;
+  accum += xt[2] * w0.z;
+  accum += xt[3] * w0.w;
+  accum += xt[4] * w1.x;
+  accum += xt[5] * w1.y;
+  accum += xt[6] * w1.z;
+  accum += xt[7] * w1.w;
+  return scale * accum + xsum * bias;
+}
+
+template <typename T>
+inline float omlx_eg_load8_exact(const device T* xp, thread float* xt) {
+  const vec<T, 4> v0 = *(const device vec<T, 4>*)(xp);
+  const vec<T, 4> v1 = *(const device vec<T, 4>*)(xp + 4);
+  float sum = 0.0f;
+  sum += v0[0]; xt[0] = v0[0];
+  sum += v0[1]; xt[1] = v0[1];
+  sum += v0[2]; xt[2] = v0[2];
+  sum += v0[3]; xt[3] = v0[3];
+  sum += v1[0]; xt[4] = v1[0];
+  sum += v1[1]; xt[5] = v1[1];
+  sum += v1[2]; xt[6] = v1[2];
+  sum += v1[3]; xt[7] = v1[3];
+  return sum;
+}
+
+template <typename T, int K_DIM, int NI_DIM, int TOPK_DIM, int GS, int CNT, bool IS_SHARED>
+METAL_FUNC void omlx_eg_gu_exact_chunk(
+    const device T* x,
+    const device uint8_t* wg_base,
+    const device T* sg_base,
+    const device T* bg_base,
+    const device uint8_t* wu_base,
+    const device T* su_base,
+    const device T* bu_base,
+    const threadgroup int* tg_toks,
+    const threadgroup int* tg_slots,
+    int off,
+    int out_row,
+    uint lane,
+    device T* y) {
+  constexpr int W_ROW = K_DIM;
+  constexpr int G_ROW = K_DIM / GS;
+  constexpr size_t YW = size_t(TOPK_DIM * NI_DIM + NI_DIM + 1);
+  const int lane_w = int(lane) * 8;
+  const int lane_g = int(lane) / (GS / 8);
+
+  const device uint8_t* wg = wg_base + size_t(out_row) * size_t(W_ROW) + lane_w;
+  const device T* sg = sg_base + size_t(out_row) * size_t(G_ROW) + lane_g;
+  const device T* bg = bg_base + size_t(out_row) * size_t(G_ROW) + lane_g;
+  const device uint8_t* wu = wu_base + size_t(out_row) * size_t(W_ROW) + lane_w;
+  const device T* su = su_base + size_t(out_row) * size_t(G_ROW) + lane_g;
+  const device T* bu = bu_base + size_t(out_row) * size_t(G_ROW) + lane_g;
+
+  float acc_g[CNT];
+  float acc_u[CNT];
+  #pragma unroll
+  for (int c = 0; c < CNT; ++c) {
+    acc_g[c] = 0.0f;
+    acc_u[c] = 0.0f;
+  }
+
+  for (int k = 0; k < K_DIM; k += 256) {
+    const uint2 wg2 = *(const device uint2*)wg;
+    const float sgf = float(sg[0]);
+    const float bgf = float(bg[0]);
+    const uint2 wu2 = *(const device uint2*)wu;
+    const float suf = float(su[0]);
+    const float buf = float(bu[0]);
+    #pragma unroll
+    for (int c = 0; c < CNT; ++c) {
+      float xt[8];
+      const int tok = tg_toks[off + c];
+      const float xsum = omlx_eg_load8_exact<T>(
+          x + size_t(tok) * size_t(K_DIM) + k + lane_w, xt);
+      acc_g[c] += omlx_eg_qdot8_exact(wg2, xt, sgf, bgf, xsum);
+      acc_u[c] += omlx_eg_qdot8_exact(wu2, xt, suf, buf, xsum);
+    }
+    wg += 256;
+    wu += 256;
+    sg += 256 / GS;
+    bg += 256 / GS;
+    su += 256 / GS;
+    bu += 256 / GS;
+  }
+
+  #pragma unroll
+  for (int c = 0; c < CNT; ++c) {
+    const float gv = simd_sum(acc_g[c]);
+    const float uv = simd_sum(acc_u[c]);
+    if (lane == 0u) {
+      const size_t tok = size_t(tg_toks[off + c]);
+      const size_t col = IS_SHARED
+          ? (size_t(TOPK_DIM) * size_t(NI_DIM) + size_t(out_row))
+          : (size_t(tg_slots[off + c]) * size_t(NI_DIM) + size_t(out_row));
+      y[tok * YW + col] = omlx_eg_swiglu<T>(gv, uv);
+    }
+  }
+}
+
+template <typename T, int K_DIM, int NI_DIM, int TOPK_DIM, int GS, bool IS_SHARED>
+METAL_FUNC void omlx_eg_gu_exact_dispatch(
+    const device T* x,
+    const device uint8_t* wg_base,
+    const device T* sg_base,
+    const device T* bg_base,
+    const device uint8_t* wu_base,
+    const device T* su_base,
+    const device T* bu_base,
+    const threadgroup int* tg_toks,
+    const threadgroup int* tg_slots,
+    int cnt,
+    int out_row,
+    uint lane,
+    device T* y) {
+  int off = 0;
+  while (off < cnt) {
+    const int rem = min(8, cnt - off);
+    switch (rem) {
+      case 1:
+        omlx_eg_gu_exact_chunk<T, K_DIM, NI_DIM, TOPK_DIM, GS, 1, IS_SHARED>(
+            x, wg_base, sg_base, bg_base, wu_base, su_base, bu_base,
+            tg_toks, tg_slots, off, out_row, lane, y);
+        break;
+      case 2:
+        omlx_eg_gu_exact_chunk<T, K_DIM, NI_DIM, TOPK_DIM, GS, 2, IS_SHARED>(
+            x, wg_base, sg_base, bg_base, wu_base, su_base, bu_base,
+            tg_toks, tg_slots, off, out_row, lane, y);
+        break;
+      case 3:
+        omlx_eg_gu_exact_chunk<T, K_DIM, NI_DIM, TOPK_DIM, GS, 3, IS_SHARED>(
+            x, wg_base, sg_base, bg_base, wu_base, su_base, bu_base,
+            tg_toks, tg_slots, off, out_row, lane, y);
+        break;
+      case 4:
+        omlx_eg_gu_exact_chunk<T, K_DIM, NI_DIM, TOPK_DIM, GS, 4, IS_SHARED>(
+            x, wg_base, sg_base, bg_base, wu_base, su_base, bu_base,
+            tg_toks, tg_slots, off, out_row, lane, y);
+        break;
+      case 5:
+        omlx_eg_gu_exact_chunk<T, K_DIM, NI_DIM, TOPK_DIM, GS, 5, IS_SHARED>(
+            x, wg_base, sg_base, bg_base, wu_base, su_base, bu_base,
+            tg_toks, tg_slots, off, out_row, lane, y);
+        break;
+      case 6:
+        omlx_eg_gu_exact_chunk<T, K_DIM, NI_DIM, TOPK_DIM, GS, 6, IS_SHARED>(
+            x, wg_base, sg_base, bg_base, wu_base, su_base, bu_base,
+            tg_toks, tg_slots, off, out_row, lane, y);
+        break;
+      case 7:
+        omlx_eg_gu_exact_chunk<T, K_DIM, NI_DIM, TOPK_DIM, GS, 7, IS_SHARED>(
+            x, wg_base, sg_base, bg_base, wu_base, su_base, bu_base,
+            tg_toks, tg_slots, off, out_row, lane, y);
+        break;
+      default:
+        omlx_eg_gu_exact_chunk<T, K_DIM, NI_DIM, TOPK_DIM, GS, 8, IS_SHARED>(
+            x, wg_base, sg_base, bg_base, wu_base, su_base, bu_base,
+            tg_toks, tg_slots, off, out_row, lane, y);
+        break;
+    }
+    off += rem;
+  }
+}
+"""
+
+_EG_GU_EXACT_SRC = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const uint lid = thread_index_in_threadgroup;
+    const uint3 tg = threadgroup_position_in_grid;
+    const int col_tile = int(tg.x);
+    const int tidx = int(tg.y);
+    const int M_RT = int(x_shape[0]);
+    const int out_row = col_tile * NSG + sg;
+    constexpr size_t YW = size_t(TOPK * NI + NI + 1);
+
+    threadgroup int tg_toks[16];
+    threadgroup int tg_slots[16];
+
+    if (tidx == 0) {
+      if (col_tile == 0) {
+        const int lane_w = int(lane) * 8;
+        const int lane_g = int(lane) / (GS_GATE / 8);
+        for (int r = sg; r < M_RT; r += NSG) {
+          const device uint8_t* gw = (const device uint8_t*)g_w + lane_w;
+          const device T* gs = g_s + lane_g;
+          const device T* gb = g_b + lane_g;
+          float acc = 0.0f;
+          for (int k = 0; k < K; k += 256) {
+            float xt[8];
+            const float xsum = omlx_eg_load8_exact<T>(
+                x + size_t(r) * size_t(K) + k + lane_w, xt);
+            const uint2 w2 = *(const device uint2*)gw;
+            acc += omlx_eg_qdot8_exact(w2, xt, float(gs[0]), float(gb[0]), xsum);
+            gw += 256;
+            gs += 256 / GS_GATE;
+            gb += 256 / GS_GATE;
+          }
+          const float v = simd_sum(acc);
+          if (lane == 0u) {
+            y[size_t(r) * YW + size_t(TOPK * NI + NI)] = static_cast<T>(v);
+          }
+        }
+      }
+      if (int(lid) < M_RT) {
+        tg_toks[lid] = int(lid);
+        tg_slots[lid] = 0;
+      }
+      threadgroup_barrier(mem_flags::mem_threadgroup);
+      omlx_eg_gu_exact_dispatch<T, K, NI, TOPK, GS_SH, true>(
+          x, (const device uint8_t*)sg_w, sg_s, sg_b,
+          (const device uint8_t*)su_w, su_s, su_b,
+          tg_toks, tg_slots, M_RT, out_row, lane, y);
+      return;
+    }
+
+    const uint rt_idx = uint(tidx - 1);
+    if (rt_idx >= tile_count[0]) return;
+    const uint4 desc = *((const device uint4*)tiles + rt_idx);
+    const size_t expert = size_t(desc.x);
+    const uint p_start = desc.y;
+    const int cnt = int(desc.z);
+
+    if (int(lid) < cnt) {
+      const uint p = pair_list[p_start + lid];
+      tg_toks[lid] = int(p / uint(TOPK));
+      tg_slots[lid] = int(p % uint(TOPK));
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const size_t w_exp = expert * size_t(2 * NI) * size_t(K);
+    const size_t m_exp = expert * size_t(2 * NI) * size_t(K / GS_ROU);
+    omlx_eg_gu_exact_dispatch<T, K, NI, TOPK, GS_ROU, false>(
+        x,
+        (const device uint8_t*)w + w_exp, scales + m_exp, biases + m_exp,
+        (const device uint8_t*)w + w_exp + size_t(NI) * size_t(K),
+        scales + m_exp + size_t(NI) * size_t(K / GS_ROU),
+        biases + m_exp + size_t(NI) * size_t(K / GS_ROU),
+        tg_toks, tg_slots, cnt, out_row, lane, y);
+"""
+
 
 # ---------------------------------------------------------------------------
 # Cached kernel builders
@@ -760,6 +1106,32 @@ def _combine_kernel():
     )
 
 
+@cache
+def _topk_group_small_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_qwen35_moe_eg_topk_group_small",
+        input_names=["logits"],
+        output_names=["scores", "indices", "tiles", "tile_count", "pair_list"],
+        header=_TOPK_GROUP_HEADER,
+        source=_TOPK_GROUP_SMALL_SRC,
+    )
+
+
+@cache
+def _eg_gu_exact_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_qwen35_moe_eg_gate_up_exact",
+        input_names=[
+            "x", "w", "scales", "biases",
+            "sg_w", "sg_s", "sg_b", "su_w", "su_s", "su_b", "g_w", "g_s", "g_b",
+            "tiles", "tile_count", "pair_list",
+        ],
+        output_names=["y"],
+        header=_EG_EXACT_HEADER,
+        source=_EG_GU_EXACT_SRC,
+    )
+
+
 # ---------------------------------------------------------------------------
 # Per-module plan & dispatch
 # ---------------------------------------------------------------------------
@@ -809,6 +1181,20 @@ class _SKPlan(NamedTuple):
     sh_gu_operands: tuple
     sh_dn_operands: tuple
     pinned_weights: tuple  # keeps full backing stacked arrays alive
+
+
+class _GroupedGUPlan(NamedTuple):
+    hidden: int
+    inter: int
+    num_experts: int
+    top_k: int
+    dtype: mx.Dtype
+    gs_rou_gu: int
+    gs_sh_gu: int
+    gs_gate: int
+    gu_views: tuple
+    sh_gu_operands: tuple
+    pinned_weights: tuple  # keeps full backing stacked array alive
 
 
 def _build_sk_plan(block) -> _SKPlan | None:
@@ -899,6 +1285,86 @@ def _build_sk_plan(block) -> _SKPlan | None:
         sh_gu_operands=ops(sg) + ops(su) + ops(sh_gate),
         sh_dn_operands=ops(sd),
         pinned_weights=full_gu + full_dn,
+    )
+
+
+def _build_grouped_gu_plan(block) -> _GroupedGUPlan | None:
+    """Plan for bit-exact 8-bit expert-grouped gate+up (pure SIMD, no NAX)."""
+    from mlx_vlm.models.qwen3_5.language import Qwen3_5MLP
+    from mlx_vlm.models.switch_layers import QuantizedSwitchLinear, SwiGLU
+
+    if block.training:
+        return None
+    if not getattr(block, "norm_topk_prob", True):
+        return None
+    if getattr(block, "sharding_group", None) is not None:
+        return None
+    top_k = getattr(block, "top_k", None)
+    ne = getattr(block, "num_experts", None)
+    if top_k not in _TOP_KS or not isinstance(ne, int):
+        return None
+    if ne < 128 or ne > _MAX_EXPERTS or ne % 128 != 0:
+        return None
+
+    switch_mlp = block.get("switch_mlp")
+    shared = block.get("shared_expert")
+    sh_gate = block.get("shared_expert_gate")
+    if (
+        switch_mlp is None
+        or type(switch_mlp.get("activation")) is not SwiGLU
+        or type(shared) is not Qwen3_5MLP
+        or sh_gate is None
+    ):
+        return None
+
+    gate_up = switch_mlp.get("gate_up_proj")
+    if gate_up is None or "scales" not in gate_up:
+        return None
+    dtype = gate_up["scales"].dtype
+    if dtype not in (mx.bfloat16, mx.float16):
+        return None
+    if not _q8_ok(gate_up, QuantizedSwitchLinear, dtype):
+        return None
+
+    sg = shared.get("gate_proj")
+    su = shared.get("up_proj")
+    if not all(_q8_ok(layer, nn.QuantizedLinear, dtype) for layer in (sg, su, sh_gate)):
+        return None
+    if sg.group_size != su.group_size:
+        return None
+
+    if gate_up["weight"].ndim != 3 or gate_up["weight"].shape[0] != ne:
+        return None
+    hidden = int(gate_up["weight"].shape[-1]) * 4  # 8-bit: 4 codes per uint32
+    inter = int(gate_up["weight"].shape[1]) // 2
+    # 8-bit qmv_fast requires K % 256 == 0 and gathered N (= 2 * inter) % 8 == 0.
+    if (
+        hidden < 256
+        or hidden % 256 != 0
+        or inter < _EG_NSG
+        or inter % _EG_NSG != 0
+        or gate_up["weight"].shape != (ne, 2 * inter, hidden // 4)
+        or sg["weight"].shape != (inter, hidden // 4)
+        or su["weight"].shape != (inter, hidden // 4)
+        or sh_gate["weight"].shape != (1, hidden // 4)
+    ):
+        return None
+
+    full_gu = tuple(gate_up[k] for k in ("weight", "scales", "biases"))
+    gu_views = tuple(_expert_view(a) for a in full_gu)
+    ops = lambda layer: tuple(layer[k] for k in ("weight", "scales", "biases"))
+    return _GroupedGUPlan(
+        hidden=hidden,
+        inter=inter,
+        num_experts=ne,
+        top_k=top_k,
+        dtype=dtype,
+        gs_rou_gu=int(gate_up.group_size),
+        gs_sh_gu=int(sg.group_size),
+        gs_gate=int(sh_gate.group_size),
+        gu_views=gu_views,
+        sh_gu_operands=ops(sg) + ops(su) + ops(sh_gate),
+        pinned_weights=full_gu,
     )
 
 
@@ -1035,6 +1501,103 @@ def _run_plan(plan: _SKPlan, x_flat: mx.array, logits_flat: mx.array) -> mx.arra
     )[0]
 
 
+def _run_grouped_gu_plan(
+    plan: _GroupedGUPlan, x_flat: mx.array, logits_flat: mx.array
+) -> tuple[mx.array, mx.array, mx.array]:
+    rows = int(x_flat.shape[0])
+    ne = plan.num_experts
+    top_k = plan.top_k
+    n_pairs = rows * top_k
+    max_tiles = min(ne, n_pairs)
+    n_sg_tg = max(ne // 32, 16)
+    yw = top_k * plan.inter + plan.inter + 1
+
+    scores, indices, tiles, tile_count, pair_list = _topk_group_small_kernel()(
+        inputs=[logits_flat],
+        template=[
+            ("T", plan.dtype),
+            ("NE", ne),
+            ("TOPK", top_k),
+            ("N_SG", n_sg_tg),
+        ],
+        grid=(n_sg_tg * 32, 1, 1),
+        threadgroup=(n_sg_tg * 32, 1, 1),
+        output_shapes=[(rows, top_k), (n_pairs,), (max_tiles * 4,), (1,), (n_pairs,)],
+        output_dtypes=[plan.dtype, mx.uint32, mx.uint32, mx.uint32, mx.uint32],
+    )
+
+    h = _eg_gu_exact_kernel()(
+        inputs=[
+            x_flat,
+            *plan.gu_views,
+            *plan.sh_gu_operands,
+            tiles,
+            tile_count,
+            pair_list,
+        ],
+        template=[
+            ("T", plan.dtype),
+            ("K", plan.hidden),
+            ("NI", plan.inter),
+            ("TOPK", top_k),
+            ("GS_ROU", plan.gs_rou_gu),
+            ("GS_SH", plan.gs_sh_gu),
+            ("GS_GATE", plan.gs_gate),
+            ("NSG", _EG_NSG),
+        ],
+        grid=((plan.inter // _EG_NSG) * 32 * _EG_NSG, 1 + max_tiles, 1),
+        threadgroup=(32 * _EG_NSG, 1, 1),
+        output_shapes=[(rows, yw)],
+        output_dtypes=[plan.dtype],
+    )[0]
+
+    return h, indices.reshape(rows, top_k), scores
+
+
+def routed_grouped_gate_up_logits(
+    block, x_flat: mx.array, logits_flat: mx.array
+) -> tuple[mx.array, mx.array, mx.array] | None:
+    """Bit-exact 2-launch expert-grouped gate+up for ``GROUPED_MIN_ROWS..GROUPED_MAX_ROWS``
+    rows on 8-bit affine Qwen MoE blocks.
+
+    Returns ``(h, indices, scores)`` matching ``qwen35_moe_routed_decode``'s
+    packed ``[M, top_k * inter + inter + 1]`` layout for ``_window_down``, or
+    ``None`` outside the supported layout.
+    """
+    global _GROUPED_DISABLED, _GROUPED_PROVEN
+    if _GROUPED_DISABLED or x_flat.ndim != 2 or logits_flat.ndim != 2:
+        return None
+    if x_flat.dtype not in (mx.bfloat16, mx.float16) or logits_flat.dtype != x_flat.dtype:
+        return None
+    rows, hidden = int(x_flat.shape[0]), int(x_flat.shape[1])
+    if not (GROUPED_MIN_ROWS <= rows <= GROUPED_MAX_ROWS):
+        return None
+    plan = cached_per_module(block, "_omlx_routed_grouped_gu_plan", _build_grouped_gu_plan, depth=2)
+    if (
+        plan is None
+        or plan.hidden != hidden
+        or plan.dtype != x_flat.dtype
+        or logits_flat.shape != (rows, plan.num_experts)
+    ):
+        return None
+    x_c = mx.contiguous(x_flat)
+    logits_c = mx.contiguous(logits_flat)
+    try:
+        h, indices, scores = _run_grouped_gu_plan(plan, x_c, logits_c)
+        if not _GROUPED_PROVEN:
+            mx.eval(h, indices, scores)
+            _GROUPED_PROVEN = True
+            logger.info("Qwen MoE bit-exact expert-grouped gate+up engaged")
+    except Exception:
+        _GROUPED_DISABLED = True
+        logger.warning(
+            "Qwen MoE expert-grouped gate+up failed; falling back",
+            exc_info=True,
+        )
+        return None
+    return h, indices, scores
+
+
 def routed_splitk_nax(block, x: mx.array) -> mx.array | None:
     """Run an 8-bit affine Qwen MoE block for ``MIN_ROWS..MAX_ROWS`` rows via
     Split-K direct-register NAX, or return ``None`` to keep the caller's path.
@@ -1070,4 +1633,11 @@ def routed_splitk_nax(block, x: mx.array) -> mx.array | None:
     return y.reshape(x.shape)
 
 
-__all__ = ["MAX_ROWS", "MIN_ROWS", "routed_splitk_nax"]
+__all__ = [
+    "GROUPED_MAX_ROWS",
+    "GROUPED_MIN_ROWS",
+    "MAX_ROWS",
+    "MIN_ROWS",
+    "routed_grouped_gate_up_logits",
+    "routed_splitk_nax",
+]
