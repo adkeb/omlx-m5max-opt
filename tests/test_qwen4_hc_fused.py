@@ -1914,3 +1914,119 @@ def test_verify_forward_dispatch_respects_arming_and_row_exact(monkeypatch):
         assert calls == [((6, 4, width), False), ((6, 4, width), True)]
     finally:
         set_verify_qmm_armed(False)
+
+
+def _qwen4_35b_q8_module(use_combine: bool = True, seed: int = 20261207):
+    mx.random.seed(seed)
+    compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    from mlx_vlm.models.qwen4_exp.language import Qwen4ExpGatedResidual, Qwen4ExpRMSNorm
+
+    hidden, lowrank = 2048, 256
+    width = HC * hidden
+    module = Qwen4ExpGatedResidual.__new__(Qwen4ExpGatedResidual)
+    nn.Module.__init__(module)
+    module.hc_count, module.hidden_size, module.hc_lowrank = HC, hidden, lowrank
+    module.hc_norm = Qwen4ExpRMSNorm(width, group_size=hidden, eps=1e-6)
+    module.hc_norm.weight = (mx.random.normal((width,)) * 0.05).astype(mx.bfloat16)
+    module.input_mix_weight_down = nn.QuantizedLinear(width, lowrank, bias=False, group_size=64, bits=8)
+    module.input_mix_weight_up = nn.QuantizedLinear(lowrank, width, bias=False, group_size=64, bits=8)
+    if use_combine:
+        module.block_inject_weight = nn.QuantizedLinear(width, HC, bias=False, group_size=64, bits=8)
+    for name in ("input_mix_weight_down", "input_mix_weight_up", "block_inject_weight"):
+        proj = getattr(module, name, None)
+        if proj is not None:
+            proj.scales = (mx.abs(mx.random.normal(proj.scales.shape)) * 0.01 + 0.002).astype(mx.bfloat16)
+            proj.biases = (mx.random.normal(proj.biases.shape) * 0.005).astype(mx.bfloat16)
+    mx.eval(module.parameters())
+    return module
+
+
+@needs_metal
+@pytest.mark.parametrize("use_combine", [True, False])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_q8_u4_decode_matches_reference_and_is_row_exact(use_combine, with_write, monkeypatch):
+    monkeypatch.setattr(hc_fused, "_DECODE_Q8_U4", True)
+    module = _qwen4_35b_q8_module(use_combine=use_combine, seed=101 + int(use_combine) + 2 * int(with_write))
+    width = HC * 2048
+    x8 = (mx.random.normal((1, 8, width)) * 0.5).astype(mx.bfloat16)
+    branch8 = (mx.random.normal((1, 8, 2048)) * 0.2).astype(mx.bfloat16)
+    gate8 = mx.random.uniform(0.0, 2.0, (1, 8, HC)).astype(mx.bfloat16)
+    mx.eval(x8, branch8, gate8)
+
+    # Single-row outputs establish the exact row-invariant reference.
+    single_outs = []
+    for r in range(8):
+        w_r = (branch8[:, r : r + 1], gate8[:, r : r + 1]) if with_write else None
+        out_r = hc_fused.fused_forward(module, x8[:, r : r + 1], w_r)
+        assert out_r is not None
+        single_outs.append(out_r if isinstance(out_r, tuple) else (out_r,))
+    mx.eval(single_outs)
+
+    for rows in (1, 4, 5, 6, 8):
+        w = (branch8[:, :rows], gate8[:, :rows]) if with_write else None
+        got = hc_fused.fused_forward(module, x8[:, :rows], w)
+        assert got is not None
+        got_t = got if isinstance(got, tuple) else (got,)
+        mx.eval(got_t)
+        # Strict row-exact bit equality across M=1..8.
+        for r in range(rows):
+            for field_idx, arr in enumerate(got_t):
+                assert mx.array_equal(
+                    arr[:, r : r + 1].view(mx.uint16),
+                    single_outs[r][field_idx].view(mx.uint16),
+                ).item(), (rows, r, field_idx)
+        # Parity against canonical and FP32 reference.
+        expected_x = language._hc_write(x8[:, :rows], *w) if with_write else x8[:, :rows]
+        canon = module._forward(expected_x)
+        ref_mixed, ref_inj = _reference_fp32(module, expected_x)
+        mx.eval(canon, ref_mixed, ref_inj)
+        canon_mixed = canon[0] if use_combine else canon
+        max_vs_canon, mean_vs_canon = _ulps(got_t[0], canon_mixed)
+        assert max_vs_canon <= 16 and mean_vs_canon <= 0.5
+        if use_combine:
+            assert _ulps(got_t[2], canon[2])[0] <= 4
+            assert _ulps(got_t[2], ref_inj)[0] <= 4
+        if with_write:
+            assert mx.array_equal(
+                got_t[1].view(mx.uint16), expected_x.view(mx.uint16)
+            ).item()
+
+
+@needs_nax
+@pytest.mark.parametrize("rows", [8, 16, 32, 64, 128])
+@pytest.mark.parametrize("with_write", [False, True])
+def test_q8_splitk_nax_verify_matches_reference(rows, with_write):
+    module = _qwen4_35b_q8_module(use_combine=True, seed=300 + rows + int(with_write))
+    width = HC * 2048
+    x = (mx.random.normal((1, rows, width)) * 0.5).astype(mx.bfloat16)
+    write = None
+    expected_x = x
+    if with_write:
+        branch = (mx.random.normal((1, rows, 2048)) * 0.2).astype(mx.bfloat16)
+        gate = mx.random.uniform(0.0, 2.0, (1, rows, HC)).astype(mx.bfloat16)
+        write = (branch, gate)
+        expected_x = language._hc_write(x, branch, gate)
+    mx.eval(x, expected_x)
+
+    set_verify_qmm_armed(True, row_exact=False)
+    try:
+        if rows <= hc_fused.MAX_ROWS:
+            out = hc_fused.fused_forward(module, x, write)
+        else:
+            out = hc_fused.verify_forward(module, x, write)
+    finally:
+        set_verify_qmm_armed(False)
+    assert out is not None and not hc_fused._NAX_BROKEN
+    mixed, passthrough, inj = out
+    canon_mixed, _, canon_inj = module._forward(expected_x, target_verify=True)
+    ref_mixed, ref_inj = _reference_fp32(module, expected_x)
+    mx.eval(mixed, passthrough, inj, canon_mixed, canon_inj, ref_mixed, ref_inj)
+
+    if with_write:
+        assert mx.array_equal(passthrough.view(mx.uint16), expected_x.view(mx.uint16)).item()
+    else:
+        assert passthrough is x
+    assert _ulps(inj, canon_inj)[0] <= 8
+    assert _ulps(inj, ref_inj)[0] <= max(2 * _ulps(canon_inj, ref_inj)[0], 6)
+    max_vs_canon, mean_vs_canon = _ulps(mixed, canon_mixed)
+    assert max_vs_canon <= 16 and mean_vs_canon <= 0.5

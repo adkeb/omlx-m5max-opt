@@ -1805,3 +1805,85 @@ def test_qwen4_batched_decode_engages_above_16_rows(monkeypatch, qwen4_verify, r
         cache,
         mx.bfloat16,
     )
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_qwen4_mixed_group_size_fused_plan_and_verify_bit_exact(qwen4_verify):
+    from mlx_vlm.models.cache import ArraysCache
+
+    mod = _real_qwen4_decode_module(
+        ((8, 64), (8, 128), (8, 128), (8, 128)), 51, mx.bfloat16, 2048, 32
+    )
+    mod.out_proj = _random_projection(32 * DV, 2048, 8, 128, mx.bfloat16)
+    mx.eval(mod.parameters())
+
+    plan = prework_mod._build_qwen4_verify_plan(mod)
+    assert plan is not None
+    # Each projection preserves its own group_size and scale width for direct calls.
+    assert mod.in_proj_qkv.group_size == 64
+    assert mod.in_proj_z.group_size == 128
+    assert mod.in_proj_z.scales.shape[-1] == 2048 // 128
+
+    rows = 4
+    inputs, conv_state, recurrent_state = _verify_inputs(rows, 52, mx.bfloat16, 2048, 32)
+    serial = ArraysCache(size=2)
+    serial[0], serial[1] = conv_state, recurrent_state
+    expected = []
+    for t in range(rows):
+        out = mod(inputs[:, t : t + 1], cache=serial)
+        mx.eval(out, serial[0], serial[1])
+        expected.append(out[:, 0])
+
+    got, cache, transaction = _verify_block(mod, inputs, conv_state, recurrent_state, row_exact=True)
+    assert qwen4_verify == [rows]
+    for t in range(rows):
+        assert _same(expected[t], got[:, t]), t
+    assert _same(serial[0], cache[0]) and _same(serial[1], cache[1])
+    transaction.abort()
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize("rows", [8, 16, 24])
+def test_qwen4_armed_non_row_exact_verify_engages_fused_step_and_norm_gate(
+    qwen4_verify, rows
+):
+    from mlx_vlm.models.cache import ArraysCache
+
+    mod = _real_qwen4_decode_module(
+        ((8, 64), (8, 128), (8, 128), (8, 128)), 61 + rows, mx.bfloat16, 2048, 32
+    )
+    mod.out_proj = _random_projection(32 * DV, 2048, 8, 128, mx.bfloat16)
+    mx.eval(mod.parameters())
+
+    inputs, conv_state, recurrent_state = _verify_inputs(rows, 71 + rows, mx.bfloat16, 2048, 32)
+    serial = ArraysCache(size=2)
+    serial[0], serial[1] = conv_state, recurrent_state
+    expected = []
+    for t in range(rows):
+        out = mod(inputs[:, t : t + 1], cache=serial)
+        mx.eval(out, serial[0], serial[1])
+        expected.append(out[:, 0])
+    expected_out = mx.stack(expected, axis=1)
+
+    got, cache, transaction = _verify_block(
+        mod, inputs, conv_state, recurrent_state, row_exact=False
+    )
+    assert qwen4_verify == ([rows] if rows <= prework_mod._QWEN4_VERIFY_MAX_ROWS else [])
+    for a, b in ((got, expected_out), (cache[0], serial[0]), (cache[1], serial[1])):
+        af, bf = a.astype(mx.float32), b.astype(mx.float32)
+        rel_l2 = (mx.linalg.norm(af - bf) / mx.maximum(mx.linalg.norm(bf), 1e-6)).item()
+        assert rel_l2 < 1.5e-2, rel_l2
+    # Partial-accept commit replays the recurrent state cleanly.
+    keep = rows // 2
+    transaction.commit(keep)
+    mx.eval(cache[0], cache[1])
+    assert cache[0].shape == conv_state.shape and cache[1].shape == recurrent_state.shape
+    # Check partial-accept state matches serial decode after `keep` steps.
+    serial_keep = ArraysCache(size=2)
+    serial_keep[0], serial_keep[1] = conv_state, recurrent_state
+    for t in range(keep):
+        mx.eval(mod(inputs[:, t : t + 1], cache=serial_keep), serial_keep[0], serial_keep[1])
+    for i in (0, 1):
+        af, bf = cache[i].astype(mx.float32), serial_keep[i].astype(mx.float32)
+        rel_l2 = (mx.linalg.norm(af - bf) / mx.maximum(mx.linalg.norm(bf), 1e-6)).item()
+        assert rel_l2 < 1.5e-2, (i, rel_l2)

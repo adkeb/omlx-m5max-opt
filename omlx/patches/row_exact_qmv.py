@@ -43,6 +43,9 @@ _RPS = 4
 # in the grid and hit cache); wider outputs (the vocabulary head) share each
 # weight pass between rows, up to this many per-lane input values.
 _SHARED_ROWS_MIN_TILES = 2048
+# 8-bit qmv_fast projections are DRAM-bound down to N >= 2048 (256 tiles of 8),
+# so sharing weight reads across verify rows pays for every dense projection.
+_SHARED_ROWS_MIN_TILES_8BIT = 256
 _ROW_VALUES_BUDGET = 32
 # Padding a partial row tile pays for large 8-bit weight streams. Smaller
 # matrices and 4/5/6-bit unpackers are faster with the existing divisor tile.
@@ -262,8 +265,20 @@ inline void decode_w(const device uint8_t* w, thread float* wq) {
       wv[5] = wb[2] & 0xfc;
     }
   } else if (BITS == 8) {
-    for (int i = 0; i < VALUES_PER_THREAD; i++) {
-      wq[i] = w[i];
+    if (VALUES_PER_THREAD == 8) {
+      const uint2 v = *(const device uint2*)w;
+      wq[0] = v.x & 0xffu;
+      wq[1] = (v.x >> 8) & 0xffu;
+      wq[2] = (v.x >> 16) & 0xffu;
+      wq[3] = (v.x >> 24) & 0xffu;
+      wq[4] = v.y & 0xffu;
+      wq[5] = (v.y >> 8) & 0xffu;
+      wq[6] = (v.y >> 16) & 0xffu;
+      wq[7] = (v.y >> 24) & 0xffu;
+    } else {
+      for (int i = 0; i < VALUES_PER_THREAD; i++) {
+        wq[i] = w[i];
+      }
     }
   }
 }
@@ -469,8 +484,13 @@ def _launch_geometry(
     bits: int, fast: bool, n: int, rows: int, k: int
 ) -> tuple[int, int]:
     """(rows per threadgroup, output columns per simdgroup) for one launch."""
-    if (n + 2 * _RPS - 1) // (2 * _RPS) < _SHARED_ROWS_MIN_TILES:
+    min_tiles = _SHARED_ROWS_MIN_TILES_8BIT if (bits == 8 and fast) else _SHARED_ROWS_MIN_TILES
+    if (n + 2 * _RPS - 1) // (2 * _RPS) < min_tiles:
         return 1, _RPS
+    # Five 8-bit rows fit one unrolled pass at 2 columns/simdgroup (10 accs <= 16,
+    # 40 row values <= 80), avoiding padded two-pass reads on lm_head and dense layers.
+    if bits == 8 and fast and rows == 5 and n % 4 == 0:
+        return 5, 2
     limit = _ROW_VALUES_BUDGET // _values_per_thread(bits, fast)
     rows_per_group = next(
         (d for d in range(min(rows, limit), 1, -1) if rows % d == 0), 1

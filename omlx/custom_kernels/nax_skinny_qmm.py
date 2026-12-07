@@ -214,6 +214,158 @@ _SOURCE = """
     }
 """
 
+_WASA_SK_SOURCE = """
+    using namespace metal;
+    using namespace omlx_nax;
+    using Frag = BaseNAXFrag;
+
+    constexpr int GROUPS = K / 64;
+    constexpr int BM = 32 * WM;
+
+    const int M = x_shape[0];
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const uint lane = thread_index_in_simdgroup;
+    const short2 coord = Frag::get_coord();
+    const int y_c = int(coord.y);
+    const int x_c = int(coord.x);
+    const int cx = x_c >> 2;
+
+    const int sg_k = sg / WM;
+    const int sg_m = sg % WM;
+    const int tok_base = int(threadgroup_position_in_grid.y) * BM + sg_m * 32;
+    const int n_base = int(threadgroup_position_in_grid.x) * 32;
+
+    const device uchar* wrow[2][2];
+    const device T* srow[2][2];
+    const device T* brow[2][2];
+    OMLX_NAX_UNROLL
+    for (int i = 0; i < 2; ++i) {
+        OMLX_NAX_UNROLL
+        for (int r = 0; r < 2; ++r) {
+            const int n = n_base + i * 16 + y_c + r * 8;
+            wrow[i][r] = (const device uchar*)w + ulong(n) * K + cx * 16;
+            srow[i][r] = sc + ulong(n) * (K / GS);
+            brow[i][r] = bi + ulong(n) * (K / GS);
+        }
+    }
+
+    const device T* xrow[2][2];
+    OMLX_NAX_UNROLL
+    for (int h = 0; h < 2; ++h) {
+        OMLX_NAX_UNROLL
+        for (int r = 0; r < 2; ++r) {
+            const int m = min(tok_base + h * 16 + y_c + r * 8, M - 1);
+            xrow[h][r] = x + ulong(m) * K + cx * 16;
+        }
+    }
+
+    Frag::dtype_frag_t<float> acc[2][2];
+    OMLX_NAX_UNROLL
+    for (int i = 0; i < 2; ++i) {
+        acc[i][0] = Frag::dtype_frag_t<float>(0.0f);
+        acc[i][1] = Frag::dtype_frag_t<float>(0.0f);
+    }
+
+    for (int g = sg_k; g < GROUPS; g += SK) {
+        const int gi = (GS == 128) ? (g >> 1) : g;
+        uint4 wv[2][2];
+        float s[2][2], b[2][2];
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            OMLX_NAX_UNROLL
+            for (int r = 0; r < 2; ++r) {
+                wv[i][r] = *(const device uint4*)(wrow[i][r] + g * 64);
+                s[i][r] = float(srow[i][r][gi]);
+                b[i][r] = float(brow[i][r][gi]);
+            }
+        }
+        OMLX_NAX_UNROLL
+        for (int t = 0; t < 4; ++t) {
+            Frag::dtype_frag_t<T> Xb[2];
+            OMLX_NAX_UNROLL
+            for (int h = 0; h < 2; ++h) {
+                OMLX_NAX_UNROLL
+                for (int r = 0; r < 2; ++r) {
+                    const vec<T, 4> xv = *(const device vec<T, 4>*)(xrow[h][r] + g * 64 + t * 4);
+                    Xb[h][r * 4 + 0] = xv[0];
+                    Xb[h][r * 4 + 1] = xv[1];
+                    Xb[h][r * 4 + 2] = xv[2];
+                    Xb[h][r * 4 + 3] = xv[3];
+                }
+            }
+            OMLX_NAX_UNROLL
+            for (int i = 0; i < 2; ++i) {
+                Frag::dtype_frag_t<T> Wa;
+                OMLX_NAX_UNROLL
+                for (int r = 0; r < 2; ++r) {
+                    const vec<T, 4> dv = vec<T, 4>(
+                        fma(float4(as_type<uchar4>(wv[i][r][t])), s[i][r], b[i][r])
+                    );
+                    Wa[r * 4 + 0] = dv[0];
+                    Wa[r * 4 + 1] = dv[1];
+                    Wa[r * 4 + 2] = dv[2];
+                    Wa[r * 4 + 3] = dv[3];
+                }
+                Frag::mma(
+                    acc[i][0], acc[i][1], Wa, metal::false_type{},
+                    Xb[0], Xb[1], metal::true_type{}
+                );
+            }
+        }
+    }
+
+    if constexpr (SK > 1) {
+        threadgroup float red[WM * (SK > 1 ? SK - 1 : 1) * 4 * 8 * 32];
+        if (sg_k > 0) {
+            OMLX_NAX_UNROLL
+            for (int i = 0; i < 2; ++i) {
+                OMLX_NAX_UNROLL
+                for (int h = 0; h < 2; ++h) {
+                    OMLX_NAX_UNROLL
+                    for (int e = 0; e < 8; ++e) {
+                        red[((((sg_m * (SK - 1) + (sg_k - 1)) * 2 + i) * 2 + h) * 8 + e) * 32 + lane] = acc[i][h][e];
+                    }
+                }
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+        if (sg_k == 0) {
+            for (int o = 0; o < SK - 1; ++o) {
+                OMLX_NAX_UNROLL
+                for (int i = 0; i < 2; ++i) {
+                    OMLX_NAX_UNROLL
+                    for (int h = 0; h < 2; ++h) {
+                        OMLX_NAX_UNROLL
+                        for (int e = 0; e < 8; ++e) {
+                            acc[i][h][e] += red[((((sg_m * (SK - 1) + o) * 2 + i) * 2 + h) * 8 + e) * 32 + lane];
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    if (sg_k == 0) {
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            OMLX_NAX_UNROLL
+            for (int h = 0; h < 2; ++h) {
+                OMLX_NAX_UNROLL
+                for (int r = 0; r < 2; ++r) {
+                    const int n = n_base + i * 16 + y_c + r * 8;
+                    OMLX_NAX_UNROLL
+                    for (int c = 0; c < 4; ++c) {
+                        const int m = tok_base + h * 16 + x_c + c;
+                        if (m < M) {
+                            y[ulong(m) * N + n] = static_cast<T>(acc[i][h][r * 4 + c]);
+                        }
+                    }
+                }
+            }
+        }
+    }
+"""
+
 BITS = (4, 5, 6, 8)
 MIN_ROWS = 9
 MAX_ROWS = 48
@@ -231,6 +383,17 @@ def _kernel():
         output_names=["y"],
         header=NAX_TILE_HEADER,
         source=_SOURCE,
+    )
+
+
+@functools.cache
+def _wasa_sk_kernel():
+    return mx.fast.metal_kernel(
+        name="omlx_nax_wasa_sk_q8",
+        input_names=["x", "w", "sc", "bi"],
+        output_names=["y"],
+        header=NAX_TILE_HEADER,
+        source=_WASA_SK_SOURCE,
     )
 
 
@@ -298,6 +461,41 @@ def skinny_qmm(
         ],
         grid=(32 * s * (N // 32), 1, 1),
         threadgroup=(32 * s, 1, 1),
+        output_shapes=[(M, N)],
+        output_dtypes=[x2.dtype],
+    )
+    return y
+
+
+def wasa_sk_qmm(
+    x2: mx.array,
+    w: mx.array,
+    scales: mx.array,
+    biases: mx.array,
+    K: int,
+    N: int,
+    *,
+    group_size: int = 64,
+    wm: int = 1,
+    sk: int = 8,
+) -> mx.array:
+    """Exact 8-bit W-as-A split-K NAX matmul for narrow-N, wide-K projections
+    (e.g. GDN out_proj / QSA o_proj: K=4096, N=2048 at M=17..128)."""
+    M = int(x2.shape[0])
+    bm = 32 * wm
+    nt = 32 * wm * sk
+    (y,) = _wasa_sk_kernel()(
+        inputs=[mx.contiguous(x2), w, scales, biases],
+        template=[
+            ("T", x2.dtype),
+            ("K", K),
+            ("N", N),
+            ("GS", group_size),
+            ("WM", wm),
+            ("SK", sk),
+        ],
+        grid=(nt * (N // 32), (M + bm - 1) // bm, 1),
+        threadgroup=(nt, 1, 1),
         output_shapes=[(M, N)],
         output_dtypes=[x2.dtype],
     )

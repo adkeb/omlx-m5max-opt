@@ -2063,6 +2063,154 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 return False
         return cache.offset + x.shape[1] > self.indexer.token_budget
 
+    def _stacked_qkv_idx(self, x: mx.array):
+        """Project (q_proj, k_proj, v_proj, indexer.index_qk_proj) in one stacked
+        quantized_matmul when all four share affine quantization and M >= 17
+        (M <= 16 keeps skinny_qmm via QuantizedLinear)."""
+        if x.ndim != 3 or x.shape[0] * x.shape[1] < 17:
+            return None
+        if type(self.indexer).__call__ is not Qwen4ExpQSAIndexer.__call__:
+            return None
+        linears = (self.q_proj, self.k_proj, self.v_proj, self.indexer.index_qk_proj)
+        first = linears[0]
+        if not all(
+            isinstance(linear, nn.QuantizedLinear)
+            and linear.bits == first.bits
+            and linear.group_size == first.group_size
+            and linear.mode == "affine"
+            and linear.biases is not None
+            and linear.scales.dtype == x.dtype
+            and linear.biases.dtype == x.dtype
+            and "bias" not in linear
+            for linear in linears
+        ):
+            return None
+        key = tuple(
+            (id(linear.weight), id(linear.scales), id(linear.biases))
+            for linear in linears
+        )
+        cached = getattr(first, "_omlx_qsa_stacked_qkv_idx", None)
+        if cached is None or cached[0] != key:
+            weights = mx.concatenate([linear.weight for linear in linears], axis=0)
+            scales = mx.concatenate([linear.scales for linear in linears], axis=0)
+            biases = mx.concatenate([linear.biases for linear in linears], axis=0)
+            mx.eval(weights, scales, biases)
+            split_indices = []
+            offset = 0
+            for linear in linears:
+                rows = linear.weight.shape[0]
+                linear.weight = weights[offset : offset + rows]
+                linear.scales = scales[offset : offset + rows]
+                linear.biases = biases[offset : offset + rows]
+                offset += rows
+                split_indices.append(offset)
+            split_indices.pop()
+            mx.eval([(linear.weight, linear.scales, linear.biases) for linear in linears])
+            mx.clear_cache()
+            key = tuple(
+                (id(linear.weight), id(linear.scales), id(linear.biases))
+                for linear in linears
+            )
+            cached = (key, weights, scales, biases, split_indices)
+            first._omlx_qsa_stacked_qkv_idx = cached
+        _, weights, scales, biases, split_indices = cached
+        proj = mx.quantized_matmul(
+            x,
+            weights,
+            scales=scales,
+            biases=biases,
+            transpose=True,
+            group_size=first.group_size,
+            bits=first.bits,
+            mode=first.mode,
+        )
+        return tuple(mx.split(proj, split_indices, axis=-1))
+
+    def _verify_attention_from_qkv(
+        self,
+        q_proj_output: mx.array,
+        keys: mx.array,
+        values: mx.array,
+        mask: Optional[mx.array],
+        cache: Optional[Any],
+        position_ids: Optional[mx.array],
+        position_embeddings: Optional[tuple[mx.array, mx.array]],
+    ) -> mx.array:
+        """Verifier attention body from already-projected (q, k, v)."""
+        batch, length, _ = q_proj_output.shape
+        queries, keys, values, gate, mask = self._prepare_projected_qkv(
+            q_proj_output,
+            keys,
+            values,
+            cache,
+            position_ids,
+            position_embeddings,
+            mask,
+        )
+        left_padded_decode = (
+            mask == "left_padded_decode" if isinstance(mask, str) else False
+        )
+        if left_padded_decode:
+            mask = None
+        output = None
+        if length > 1 or left_padded_decode:
+            output = _VERIFIER._helpers()._qwen3_5_left_padded_attention(
+                queries,
+                keys,
+                values,
+                cache=cache,
+                scale=self.scale,
+                mask=mask,
+            )
+        if output is None:
+            from mlx_vlm.models.qwen3_5.speculative_verifier import (
+                kv_sequence_length,
+                scaled_dot_product_attention as verify_sdpa,
+                slice_kv_sequence,
+            )
+
+            key_length = kv_sequence_length(keys)
+            if length == 2:
+                if isinstance(mask, str) and mask == "causal":
+                    prefix_length = key_length - length
+                    mask = (
+                        mx.arange(key_length)[None, None, None, :]
+                        < (prefix_length + mx.arange(length) + 1)[None, None, :, None]
+                    )
+                output = verify_sdpa(
+                    queries, keys, values, cache=cache, scale=self.scale, mask=mask
+                )
+            elif length > 1:
+                prefix_length = key_length - length
+                output = mx.concatenate(
+                    [
+                        verify_sdpa(
+                            queries[:, :, index : index + 1, :],
+                            slice_kv_sequence(keys, prefix_length + index + 1),
+                            slice_kv_sequence(values, prefix_length + index + 1),
+                            cache=cache,
+                            scale=self.scale,
+                            mask=(
+                                mask[
+                                    ...,
+                                    index : index + 1,
+                                    : prefix_length + index + 1,
+                                ]
+                                if isinstance(mask, mx.array) and mask.ndim >= 4
+                                else None
+                            ),
+                        )
+                        for index in range(length)
+                    ],
+                    axis=2,
+                )
+            else:
+                output = verify_sdpa(
+                    queries, keys, values, cache=cache, scale=self.scale, mask=mask
+                )
+        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+        return _VERIFIER._linear(self.o_proj, output * mx.sigmoid(gate))
+
     def _gathered_text_prefill(
         self,
         x: mx.array,
@@ -2073,13 +2221,22 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         """Project once, append both caches, and attend only to selected K/V."""
 
         batch, length, _ = x.shape
-        q_proj_output, keys, values = (
-            _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
-            if target_verify
-            else tuple(
-                projection(x) for projection in (self.q_proj, self.k_proj, self.v_proj)
-            )
+        stacked = (
+            self._stacked_qkv_idx(x)
+            if target_verify and is_verify_armed() and not _row_exact_verify_armed()
+            else None
         )
+        if stacked is not None:
+            q_proj_output, keys, values, projected_raw = stacked
+        else:
+            q_proj_output, keys, values = (
+                _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
+                if target_verify
+                else tuple(
+                    projection(x) for projection in (self.q_proj, self.k_proj, self.v_proj)
+                )
+            )
+            projected_raw = None
         past_len = cache.offset
         text_position_ids, rotary_position_ids = _split_text_mrope_positions(
             position_ids, batch, length, past_len
@@ -2089,9 +2246,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         )
 
         projected = (
-            _target_verify_linear(self.indexer.index_qk_proj, x)
-            if target_verify
-            else self.indexer.index_qk_proj(x)
+            projected_raw
+            if projected_raw is not None
+            else (
+                _target_verify_linear(self.indexer.index_qk_proj, x)
+                if target_verify
+                else self.indexer.index_qk_proj(x)
+            )
         ).reshape(
             batch,
             length,
@@ -2665,10 +2826,23 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         batch, length, _ = x.shape
         indexer = self.indexer
         ratio = indexer.compress_ratio
+        stacked = (
+            self._stacked_qkv_idx(x)
+            if target_verify and is_verify_armed() and not _row_exact_verify_armed()
+            else None
+        )
+        if stacked is not None:
+            q_proj_output, keys, values, projected_raw = stacked
+        else:
+            projected_raw = None
         projected = (
-            _target_verify_linear(indexer.index_qk_proj, x)
-            if target_verify
-            else indexer.index_qk_proj(x)
+            projected_raw
+            if projected_raw is not None
+            else (
+                _target_verify_linear(indexer.index_qk_proj, x)
+                if target_verify
+                else indexer.index_qk_proj(x)
+            )
         ).reshape(batch, length, indexer.n_heads + indexer.kv_heads, indexer.head_dim)
         index_positions = (
             position_ids
@@ -2688,11 +2862,12 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             cache_tag=indexer,
         )
 
-        q_proj_output, keys, values = (
-            _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
-            if target_verify
-            else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
-        )
+        if stacked is None:
+            q_proj_output, keys, values = (
+                _target_verify_linears((self.q_proj, self.k_proj, self.v_proj), x)
+                if target_verify
+                else (self.q_proj(x), self.k_proj(x), self.v_proj(x))
+            )
         queries, keys, values, gate, _ = self._prepare_projected_qkv(
             q_proj_output, keys, values, cache, position_ids, None, None
         )
@@ -2846,12 +3021,21 @@ class Qwen4ExpAttention(Qwen3_5Attention):
 
         if cache is not None and x.ndim == 3 and x.shape[1] > 1:
             cache._omlx_last_prefill_gathered = False
-        qsa_mask = self.indexer(
-            x,
-            cache,
-            position_ids,
-            target_verify=target_verify,
+        stacked = (
+            self._stacked_qkv_idx(x)
+            if target_verify and is_verify_armed() and not _row_exact_verify_armed()
+            else None
         )
+        if stacked is not None:
+            q_proj_output, keys, values, idx_proj = stacked
+            qsa_mask = self.indexer.from_projected(idx_proj, cache, position_ids)
+        else:
+            qsa_mask = self.indexer(
+                x,
+                cache,
+                position_ids,
+                target_verify=target_verify,
+            )
         if qsa_mask is not None:
             if mask is None or (isinstance(mask, str) and mask == "causal"):
                 mask = qsa_mask
@@ -2865,6 +3049,16 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 # The indexer mask already includes each row's left padding.
                 mask = qsa_mask
         if target_verify:
+            if stacked is not None:
+                return self._verify_attention_from_qkv(
+                    q_proj_output,
+                    keys,
+                    values,
+                    mask,
+                    cache,
+                    position_ids,
+                    position_embeddings,
+                )
             return _VERIFIER._attention(
                 self, x, mask, cache, position_ids, position_embeddings
             )

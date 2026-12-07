@@ -430,3 +430,17 @@ def test_shared_row_plan_unrolls_and_falls_back_when_miscompiled(monkeypatch):
     monkeypatch.setattr(row_exact_qmv, "_kernel", _miscompiled(row_exact_qmv._kernel))
     assert _bit_equal(row_exact_qmv.quantized_linear(linear2, x), expected2)
     assert list(row_exact_qmv._UNROLLED_VERDICTS.values()) == [False]
+
+
+@pytest.mark.parametrize("k, n, gs, rows", [
+    (4096, 2048, 128, 4),
+    (4096, 2048, 128, 5),
+    (2048, 8192, 64, 4),
+    (2048, 8192, 64, 5),
+])
+def test_q8_shared_rows_and_five_row_single_pass_are_bit_exact(k, n, gs, rows):
+    linear = _linear(k, n, 8, gs, seed=k + n + rows)
+    x = mx.random.normal((1, rows, k)).astype(mx.bfloat16)
+    plan = row_exact_qmv._plan(linear, x, rows)
+    assert plan is not None and plan.padding == 0
+    assert _bit_equal(row_exact_qmv.quantized_linear(linear, x), _serial(linear, x))

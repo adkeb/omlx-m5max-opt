@@ -35,6 +35,7 @@ import mlx.nn as nn
 from mlx_vlm.speculative.ops.linear import _target_verify_linear
 
 from omlx.patches.module_cache import cached_per_module, stacked_weights
+from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_qmm_armed
 
 from . import hc_prefill_nax
 from .hc_projection import _HEADER
@@ -56,6 +57,10 @@ _NAX_DISABLED = False
 _NAX_AVAILABLE: bool | None = None
 _NAX_BROKEN = False
 _DECODE_V2 = True
+# Disabled by default on live 40L Qwen4: 3-launch q8_u4 is +0.12..+0.80ms slower
+# than 2-launch v2 at M=1..7; M>=8 armed verify uses split-K NAX (_nax_prefill).
+_DECODE_Q8_U4 = False
+_Q8_U4_MAX_ROWS = 8
 _KERNELS: dict[str, object] = {}
 _VALIDATED: set[tuple] = set()
 _FAILURE_LOGGED = False
@@ -629,6 +634,233 @@ inline float hc_load_vector_tg(const threadgroup T* x, thread float* xt) {
 
 _V2_HEADER = _HEADER + _TG_HEADER
 
+# Peak-BW 8-bit group-64 multi-row weight-sharing decode/verify kernels (M=1..8):
+# 128-bit uint4 coalesced loads, 4 simdgroups/TG, reading down_w and up_w once
+# across all M rows with strictly row-invariant FP32 accumulation (D1(M)[r] == D1(1)).
+_Q8_U4_NORM_TEMPLATE = r"""
+    using namespace metal;
+    const uint row = threadgroup_position_in_grid.z;
+    const uint s = threadgroup_position_in_grid.y;
+    const uint tid = thread_index_in_threadgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint lane = thread_index_in_simdgroup;
+    constexpr int V4_PER = H / 512;
+    const size_t base = (size_t)row * K + (size_t)s * H + tid * (V4_PER * 4);
+    const device T* wp = w + (size_t)s * H + tid * (V4_PER * 4);
+    float4 v[V4_PER];
+    // LOAD
+    float ss = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < V4_PER; ++j) {
+        ss += dot(v[j], v[j]);
+    }
+    ss = simd_sum(ss);
+    threadgroup float part[4];
+    if (lane == 0) part[sg] = ss;
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+    float tot = (part[0] + part[1]) + (part[2] + part[3]);
+    const float inv = metal::precise::rsqrt(tot / float(H) + eps[0]);
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < V4_PER; ++j) {
+        const float4 wv = 1.0f + float4(*(const device vec<T, 4>*)(wp + j * 4));
+        *(device vec<T, 4>*)(xn + base + j * 4) = vec<T, 4>(v[j] * inv * wv);
+    }
+"""
+
+_Q8_U4_NORM_LOAD = r"""
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < V4_PER; ++j) {
+        v[j] = float4(*(const device vec<T, 4>*)(x + base + j * 4));
+    }
+"""
+
+_Q8_U4_WRITE_NORM_LOAD = r"""
+    const float g = float(gate[(size_t)row * HC + s]);
+    const device T* bp = branch + (size_t)row * H + tid * (V4_PER * 4);
+    _Pragma("clang loop unroll(full)")
+    for (int j = 0; j < V4_PER; ++j) {
+        const vec<T, 4> xv = *(const device vec<T, 4>*)(x + base + j * 4);
+        const vec<T, 4> bv = *(const device vec<T, 4>*)(bp + j * 4);
+        vec<T, 4> yv;
+        for (int i = 0; i < 4; ++i) {
+            yv[i] = T(float(xv[i]) + float(T(float(bv[i]) * g)));
+            v[j][i] = float(yv[i]);
+        }
+        *(device vec<T, 4>*)(y_out + base + j * 4) = yv;
+    }
+"""
+
+_Q8_U4_NORM_SOURCE = _Q8_U4_NORM_TEMPLATE.replace("    // LOAD\n", _Q8_U4_NORM_LOAD)
+_Q8_U4_WRITE_NORM_SOURCE = _Q8_U4_NORM_TEMPLATE.replace("    // LOAD\n", _Q8_U4_WRITE_NORM_LOAD)
+
+_Q8_U4_DOWN_SOURCE = r"""
+    using namespace metal;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const int tg = int(threadgroup_position_in_grid.x);
+    constexpr int K_GS = K / GS;
+    constexpr int SLICE = K / 4;
+    constexpr int S_GS = SLICE / GS;
+    constexpr int MAX_C = RP_TG > HC ? RP_TG : HC;
+
+    const bool is_inj = (tg >= R / RP_TG);
+    if (is_inj && INJ == 0) return;
+    const int n0 = is_inj ? 0 : tg * RP_TG;
+    const int nrows = is_inj ? HC : RP_TG;
+    const device uchar* wptr = is_inj ? (const device uchar*)inj_w : (const device uchar*)down_w;
+    const device T* sptr = is_inj ? inj_s : down_s;
+    const device T* bptr = is_inj ? inj_b : down_b;
+
+    float acc[ROWS][MAX_C];
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < ROWS; ++r) {
+        _Pragma("clang loop unroll(full)")
+        for (int c = 0; c < MAX_C; ++c) {
+            acc[r][c] = 0.0f;
+        }
+    }
+
+    const int k_base = int(sg) * SLICE;
+    const device uchar* wbase = wptr + ulong(n0) * K + k_base + lane * 16;
+    const device T* sbase = sptr + ulong(n0) * K_GS + int(sg) * S_GS;
+    const device T* bbase = bptr + ulong(n0) * K_GS + int(sg) * S_GS;
+
+    for (int k = 0; k < SLICE; k += 512) {
+        const int gi = (k + int(lane) * 16) / GS;
+        float4 x0[ROWS], x1[ROWS], x2[ROWS], x3[ROWS];
+        float xsum[ROWS];
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < ROWS; ++r) {
+            const device T* xp = xn + ulong(r) * K + k_base + k + lane * 16;
+            x0[r] = float4(*(const device vec<T, 4>*)(xp + 0));
+            x1[r] = float4(*(const device vec<T, 4>*)(xp + 4));
+            x2[r] = float4(*(const device vec<T, 4>*)(xp + 8));
+            x3[r] = float4(*(const device vec<T, 4>*)(xp + 12));
+            float4 s4 = (x0[r] + x1[r]) + (x2[r] + x3[r]);
+            xsum[r] = (s4.x + s4.y) + (s4.z + s4.w);
+        }
+        if (!is_inj) {
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < RP_TG; ++c) {
+                const uint4 wv = *(const device uint4*)(wbase + ulong(c) * K + k);
+                const float s = float(sbase[ulong(c) * K_GS + gi]);
+                const float b = float(bbase[ulong(c) * K_GS + gi]);
+                const float4 f0 = float4(as_type<uchar4>(wv.x));
+                const float4 f1 = float4(as_type<uchar4>(wv.y));
+                const float4 f2 = float4(as_type<uchar4>(wv.z));
+                const float4 f3 = float4(as_type<uchar4>(wv.w));
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < ROWS; ++r) {
+                    float d = dot(f0, x0[r]) + dot(f1, x1[r]) + dot(f2, x2[r]) + dot(f3, x3[r]);
+                    acc[r][c] = fma(s, d, fma(b, xsum[r], acc[r][c]));
+                }
+            }
+        } else {
+            _Pragma("clang loop unroll(full)")
+            for (int c = 0; c < HC; ++c) {
+                const uint4 wv = *(const device uint4*)(wbase + ulong(c) * K + k);
+                const float s = float(sbase[ulong(c) * K_GS + gi]);
+                const float b = float(bbase[ulong(c) * K_GS + gi]);
+                const float4 f0 = float4(as_type<uchar4>(wv.x));
+                const float4 f1 = float4(as_type<uchar4>(wv.y));
+                const float4 f2 = float4(as_type<uchar4>(wv.z));
+                const float4 f3 = float4(as_type<uchar4>(wv.w));
+                _Pragma("clang loop unroll(full)")
+                for (int r = 0; r < ROWS; ++r) {
+                    float d = dot(f0, x0[r]) + dot(f1, x1[r]) + dot(f2, x2[r]) + dot(f3, x3[r]);
+                    acc[r][c] = fma(s, d, fma(b, xsum[r], acc[r][c]));
+                }
+            }
+        }
+    }
+
+    threadgroup float red[4][ROWS][MAX_C];
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < ROWS; ++r) {
+        for (int c = 0; c < nrows; ++c) {
+            float v = simd_sum(acc[r][c]);
+            if (lane == 0) red[sg][r][c] = v;
+        }
+    }
+    threadgroup_barrier(mem_flags::mem_threadgroup);
+
+    const int tid = int(sg) * 32 + int(lane);
+    const int total = ROWS * nrows;
+    for (int idx = tid; idx < total; idx += 128) {
+        const int r = idx / nrows;
+        const int c = idx % nrows;
+        float v = (red[0][r][c] + red[1][r][c]) + (red[2][r][c] + red[3][r][c]);
+        v = v / float(HC);
+        if (is_inj) {
+            inj[ulong(r) * HC + c] = T(2.0f / (1.0f + metal::exp(-v)));
+        } else {
+            act[ulong(r) * R + n0 + c] = T(v / (1.0f + metal::exp(-v)));
+        }
+    }
+"""
+
+_Q8_U4_UP_SOURCE = r"""
+    using namespace metal;
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint tg = threadgroup_position_in_grid.x;
+    const int hidx = int(lane >> 4);
+    const int sub = int(lane & 15);
+    const int h = int(tg * NSG + sg) * 2 + hidx;
+    if (h >= H) return;
+
+    const int gi = (sub * 16) / GS;
+    const int R_GS = R / GS;
+
+    float4 a0[ROWS], a1[ROWS], a2[ROWS], a3[ROWS];
+    float asum[ROWS];
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < ROWS; ++r) {
+        const device T* ap = act + ulong(r) * R + sub * 16;
+        a0[r] = float4(*(const device vec<T, 4>*)(ap + 0));
+        a1[r] = float4(*(const device vec<T, 4>*)(ap + 4));
+        a2[r] = float4(*(const device vec<T, 4>*)(ap + 8));
+        a3[r] = float4(*(const device vec<T, 4>*)(ap + 12));
+        float4 s4 = (a0[r] + a1[r]) + (a2[r] + a3[r]);
+        asum[r] = (s4.x + s4.y) + (s4.z + s4.w);
+    }
+
+    float mix_acc[ROWS];
+    _Pragma("clang loop unroll(full)")
+    for (int r = 0; r < ROWS; ++r) mix_acc[r] = 0.0f;
+
+    _Pragma("clang loop unroll(full)")
+    for (int s = 0; s < HC; ++s) {
+        const int n = s * H + h;
+        const uint4 wv = *(const device uint4*)((const device uchar*)up_w + ulong(n) * R + sub * 16);
+        const float sc = float(up_s[ulong(n) * R_GS + gi]);
+        const float bi = float(up_b[ulong(n) * R_GS + gi]);
+        const float4 f0 = float4(as_type<uchar4>(wv.x));
+        const float4 f1 = float4(as_type<uchar4>(wv.y));
+        const float4 f2 = float4(as_type<uchar4>(wv.z));
+        const float4 f3 = float4(as_type<uchar4>(wv.w));
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < ROWS; ++r) {
+            float d = dot(f0, a0[r]) + dot(f1, a1[r]) + dot(f2, a2[r]) + dot(f3, a3[r]);
+            float v = fma(sc, d, bi * asum[r]);
+            v += simd_shuffle_xor(v, 1);
+            v += simd_shuffle_xor(v, 2);
+            v += simd_shuffle_xor(v, 4);
+            v += simd_shuffle_xor(v, 8);
+            if (sub == 0) {
+                float gate = 1.0f / (1.0f + metal::exp(-v));
+                mix_acc[r] += gate * float(xn[ulong(r) * K + n]);
+            }
+        }
+    }
+    if (sub == 0) {
+        _Pragma("clang loop unroll(full)")
+        for (int r = 0; r < ROWS; ++r) {
+            mixed[ulong(r) * H + h] = T(mix_acc[r] * (1.0f / float(HC)));
+        }
+    }
+"""
+
 
 def _kernel(
     name: str,
@@ -1175,14 +1407,27 @@ def _nax_prefill(
     down, up = module.input_mix_weight_down, module.input_mix_weight_up
     try:
         fused_down = hc_prefill_nax.plain_qmm_nax(rows, module.hc_lowrank)
-        if fused_down:
+        use_splitk_down = (
+            not bitwise_validate
+            and not fused_down
+            and down.bits == 8
+            and down.group_size == hc_prefill_nax.GROUP_SIZE
+            and module.hc_lowrank % 32 == 0
+            and hidden % 64 == 0
+        )
+        if fused_down or use_splitk_down:
             written, inv, inj_part = hc_prefill_nax.norm_inject(
                 module, flat, pending, rows, hc, hidden, dtype, _eps_array(module),
                 inject, inv=True,
             )
             residual = flat if written is None else written
             norm_w = module.hc_norm.weight
-            act = hc_prefill_nax.down_silu(residual, down, rows, hc, inv, norm_w)
+            if use_splitk_down:
+                act = hc_prefill_nax.down_silu_splitk(
+                    residual, down, rows, hc, inv, norm_w
+                )
+            else:
+                act = hc_prefill_nax.down_silu(residual, down, rows, hc, inv, norm_w)
             mixed, injection = hc_prefill_nax.up_tail(
                 act, up, residual, inj_part, rows, hc, hidden, inv, norm_w
             )
@@ -1220,6 +1465,7 @@ def _nax_prefill(
             inject.bits,
             write is not None,
             fused_down,
+            use_splitk_down,
         )
         if signature not in _VALIDATED:
             if bitwise_validate:
@@ -1382,6 +1628,116 @@ def prefill_forward(module, hyper_input, write=None, nax=True):
         return None
 
 
+def _decode_q8_u4_ok(rows: int, hc: int, hidden: int, lowrank: int, down, up, inject) -> bool:
+    """Whether the 8-bit group-64 uint4 multi-row weight-sharing kernels apply."""
+    return (
+        _DECODE_Q8_U4
+        and _DECODE_V2
+        and 1 <= rows <= _Q8_U4_MAX_ROWS
+        and hc == 4
+        and hidden == 2048
+        and lowrank == 256
+        and down.bits == 8
+        and up.bits == 8
+        and down.group_size == 64
+        and up.group_size == 64
+        and (inject is None or (inject.bits == 8 and inject.group_size == 64))
+    )
+
+
+def _kernel_q8_u4_forward(module, flat, operands, rows, hc, hidden, lowrank, dtype, down, up, inject):
+    """3-launch uint4 coalesced multi-row weight-sharing HC forward (M=1..8)."""
+    width = hc * hidden
+    eps = _eps_array(module)
+    if operands is None:
+        written = None
+        (normed,) = _kernel(
+            "omlx_qwen4_hc_q8_u4_norm",
+            ["x", "w", "eps"],
+            ["xn"],
+            _Q8_U4_NORM_SOURCE,
+        )(
+            inputs=[flat, module["hc_norm"]["weight"], eps],
+            template=[("T", dtype), ("K", width), ("H", hidden), ("HC", hc)],
+            grid=(128, hc, rows),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(rows, width)],
+            output_dtypes=[dtype],
+        )
+    else:
+        written, normed = _kernel(
+            "omlx_qwen4_hc_q8_u4_write_norm",
+            ["x", "branch", "gate", "w", "eps"],
+            ["y_out", "xn"],
+            _Q8_U4_WRITE_NORM_SOURCE,
+        )(
+            inputs=[flat, *operands, module["hc_norm"]["weight"], eps],
+            template=[("T", dtype), ("K", width), ("H", hidden), ("HC", hc)],
+            grid=(128, hc, rows),
+            threadgroup=(128, 1, 1),
+            output_shapes=[(rows, width), (rows, width)],
+            output_dtypes=[dtype, dtype],
+        )
+    rp_tg = 4 if rows <= 4 else 2
+    inj_src = inject if inject is not None else down
+    has_inj = inject is not None
+    down_tgs = lowrank // rp_tg + int(has_inj)
+    act, injection = _kernel(
+        "omlx_qwen4_hc_q8_u4_down",
+        ["xn", "down_w", "down_s", "down_b", "inj_w", "inj_s", "inj_b"],
+        ["act", "inj"],
+        _Q8_U4_DOWN_SOURCE,
+    )(
+        inputs=[
+            normed,
+            down["weight"],
+            down["scales"],
+            down["biases"],
+            inj_src["weight"],
+            inj_src["scales"],
+            inj_src["biases"],
+        ],
+        template=[
+            ("T", dtype),
+            ("K", width),
+            ("R", lowrank),
+            ("HC", hc),
+            ("GS", 64),
+            ("ROWS", rows),
+            ("RP_TG", rp_tg),
+            ("INJ", 1 if has_inj else 0),
+        ],
+        grid=(down_tgs * 128, 1, 1),
+        threadgroup=(128, 1, 1),
+        output_shapes=[(rows, lowrank), (rows if has_inj else 1, hc)],
+        output_dtypes=[dtype, dtype],
+    )
+    up_nsg = 4
+    (mixed,) = _kernel(
+        "omlx_qwen4_hc_q8_u4_up",
+        ["xn", "act", "up_w", "up_s", "up_b"],
+        ["mixed"],
+        _Q8_U4_UP_SOURCE,
+    )(
+        inputs=[normed, act, up["weight"], up["scales"], up["biases"]],
+        template=[
+            ("T", dtype),
+            ("K", width),
+            ("H", hidden),
+            ("R", lowrank),
+            ("HC", hc),
+            ("GS", 64),
+            ("ROWS", rows),
+            ("NSG", up_nsg),
+        ],
+        grid=((hidden // (2 * up_nsg)) * up_nsg * 32, 1, 1),
+        threadgroup=(up_nsg * 32, 1, 1),
+        output_shapes=[(rows, hidden)],
+        output_dtypes=[dtype],
+    )
+    return written, mixed, injection
+
+
 def fused_forward(module, hyper_input, write=None):
     """Return fused outputs, or None on construction or first-evaluation failure.
 
@@ -1400,13 +1756,40 @@ def fused_forward(module, hyper_input, write=None):
         inject = module.get("block_inject_weight")
         flat = hyper_input.reshape(rows, width)
         dtype = hyper_input.dtype
+        # Armed non-row-exact verify at M=8..16 on M5 NAX: split-K NAX down +
+        # inv-normed up_tail beats per-row decode kernels 1.24-1.90x.
+        if (
+            rows >= 8
+            and is_verify_qmm_armed()
+            and down.bits == 8
+            and _nax_layout_ok(module, width, inject)
+        ):
+            nax_out = _nax_prefill(
+                module,
+                hyper_input,
+                flat,
+                write,
+                rows,
+                hc,
+                hidden,
+                dtype,
+                inject,
+                bitwise_validate=False,
+            )
+            if nax_out is not None:
+                return nax_out
         operands = None
         if write is not None:
             operands = _write_operands(hyper_input, write, hidden, hc)
             if operands is None:
                 return None
-        v2 = _decode_v2(rows, hc, hidden, lowrank, up.bits, inject is not None)
-        if v2:
+        q8_u4 = _decode_q8_u4_ok(rows, hc, hidden, lowrank, down, up, inject)
+        v2 = False if q8_u4 else _decode_v2(rows, hc, hidden, lowrank, up.bits, inject is not None)
+        if q8_u4:
+            written, mixed, injection = _kernel_q8_u4_forward(
+                module, flat, operands, rows, hc, hidden, lowrank, dtype, down, up, inject
+            )
+        elif v2:
             written, normed, parts = _kernel_norm_down(
                 module, flat, operands, rows, hc, hidden, lowrank, dtype, down, inject
             )
@@ -1487,6 +1870,7 @@ def fused_forward(module, hyper_input, write=None):
             inject.group_size if inject is not None else None,
             write is not None,
             v2,
+            q8_u4,
         )
         if signature not in _VALIDATED:
             # Metal compilation is lazy. Validate once, without synchronizing

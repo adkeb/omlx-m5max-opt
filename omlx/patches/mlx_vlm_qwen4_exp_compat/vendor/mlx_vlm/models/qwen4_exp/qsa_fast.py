@@ -43,8 +43,9 @@ _NAX_QSA_MAIN_PROVEN = False
 _NATIVE_SCORE_MIN_ROWS = 32
 # Top-k: argpartition ties or wins below (NAX: 0.26-0.31 vs 0.26 ms, one row).
 _NATIVE_TOPK_MIN_ROWS = 8
-# Sparse GQA: gathered SDPA is faster below (NAX: 0.7 vs 1.6 ms, verify width).
-_NATIVE_MAIN_MIN_ROWS = 24
+# Sparse GQA: direct NAX/native sparse GQA avoids materializing [M, 2, 2051, 256]
+# gathered K/V + FP32 scores, beating portable gathered attention 2.2-5.0x at M=2..16 on M5.
+_NATIVE_MAIN_MIN_ROWS = 2
 _SPARSE_GQA_QUERY_HEADS = frozenset({16, 24})
 
 

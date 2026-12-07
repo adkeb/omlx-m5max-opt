@@ -1574,10 +1574,12 @@ def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -
     ):
         return False
     if b == 8 and gs == 128:
-        if m > (32 if n >= 65536 else _NAX_MMA_MAX_ROWS):
+        if n >= 65536:
+            # On wide 8-bit gs=128 lm_head, stock MLX NAX wins at M=6 and M=9..16,
+            # while skinny_qmm wins at M=7..8 and beats stock 1.15-1.20x at M=17..32.
+            return m in (7, 8) or 17 <= m <= 32
+        if m > _NAX_MMA_MAX_ROWS:
             return False
-        if n >= 65536 and m >= 6:
-            return True
         return m >= nax_skinny_qmm.MIN_ROWS and n >= 4096
     if gs != 64:
         return False
@@ -1590,9 +1592,28 @@ def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -
     return m > _NAX_MMA_MAX_ROWS or mma_eligible(M, K, N, bits, group_size, dtype)
 
 
+def wasa_sk_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> bool:
+    """Exact 8-bit split-K W-as-A NAX kernel for narrow-N, wide-K projections
+    (e.g. GDN out_proj / QSA o_proj: 4096->2048 at M=17..128)."""
+    import mlx.core as mx
+
+    m, k, n, b, gs = int(M), int(K), int(N), int(bits), int(group_size)
+    return (
+        b == 8
+        and gs in (64, 128)
+        and dtype in (mx.bfloat16, mx.float16)
+        and 17 <= m <= 128
+        and k >= 4096
+        and k % 512 == 0
+        and 1024 <= n <= 2048
+        and n % 32 == 0
+        and is_nax_available()
+    )
+
+
 def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     """Kernel an armed verify projection runs ("m1", "m1_mma", "sg8", "skinny",
-    "mma" or "vk"), or None for the stock qmm."""
+    "wasa_sk", "mma" or "vk"), or None for the stock qmm."""
     m1 = _m1_route(rows, K, N, bits, group_size, dtype)
     if m1:
         return m1
@@ -1602,7 +1623,12 @@ def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
         return "sg8"
     if skinny_eligible(rows, K, N, bits, group_size, dtype):
         return "skinny"
-    if mma_eligible(rows, K, N, bits, group_size, dtype):
+    if wasa_sk_eligible(rows, K, N, bits, group_size, dtype):
+        return "wasa_sk"
+    # On NAX hosts stock MLX NAX beats legacy vk_qmm_mma on 8-bit projections.
+    if mma_eligible(rows, K, N, bits, group_size, dtype) and not (
+        int(bits) == 8 and is_nax_available()
+    ):
         return "mma"
     if rows <= 6 and vk_eligible(rows, K, N, bits, group_size, dtype):
         return "vk"
@@ -1614,7 +1640,7 @@ def run_route(layer, x2, route: str, *, sums=None):
 
     Returns None when the route cannot read the layer's scales dtype.
     """
-    if route in ("m1", "m1_mma", "skinny") and layer.scales.dtype != x2.dtype:
+    if route in ("m1", "m1_mma", "skinny", "wasa_sk") and layer.scales.dtype != x2.dtype:
         return None
     args = (x2, layer.weight, layer.scales, layer.biases)
     if route == "m1":
@@ -1631,6 +1657,11 @@ def run_route(layer, x2, route: str, *, sums=None):
         K, N = int(x2.shape[1]), int(layer.scales.shape[0])
         return nax_skinny_qmm.skinny_qmm(
             *args, K, N, bits=layer.bits, group_size=layer.group_size
+        )
+    if route == "wasa_sk":
+        K, N = int(x2.shape[1]), int(layer.scales.shape[0])
+        return nax_skinny_qmm.wasa_sk_qmm(
+            *args, K, N, group_size=layer.group_size
         )
     if route == "mma":
         return vk_qmm_mma(*args, group_size=layer.group_size, bits=layer.bits)

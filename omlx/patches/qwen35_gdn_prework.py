@@ -42,8 +42,11 @@ import mlx.nn as nn
 from mlx_lm.models.gated_delta import normalize_qk
 from mlx_vlm.speculative.ops import linear as vlm_linear
 
+from ..custom_kernels import nax_skinny_qmm
+from ..custom_kernels.nax import is_nax_available
 from . import qwen35_gdn_verify_fused, row_exact_gemv
 from .module_cache import cached_per_module, stacked_weights
+from .qwen35_verify_qmm import _is_armed as is_verify_qmm_armed
 from .qwen35_verify_qmm import is_row_exact_armed
 from .row_exact_qmv import one_row_qmv, rows_qmv
 
@@ -1429,16 +1432,17 @@ def _one_row_fused_projections(linears, dtype):
 
     ``_target_verify_linears`` runs one-row decode through
     ``_decode_quantized_linears_fused``: one ``quantized_matmul`` over the
-    row-concatenated projections, split back, when all four share bits, group
-    size and mode. This mirrors its gate (the input is always one row of the
-    layer's compute ``dtype`` here) and shares its concatenation cache on the
-    first projection.
+    row-concatenated projections, split back, when all four share bits and mode.
+    Mixed group sizes (e.g., Qwen4 GDN ``in_proj_qkv`` gs=64 with ``z/b/a``
+    gs=128) are unified to the finest group size by repeating the coarser
+    scales/biases, which is bit-exact in ``qmv_fast`` and ``row_exact_qmv``
+    while keeping each projection's own ``scales``/``biases`` intact.
     """
     first = linears[0]
     if not all(
         isinstance(linear, nn.QuantizedLinear)
         and linear.bits == first.bits
-        and linear.group_size == first.group_size
+        and linear.group_size in _ALLOWED_GROUPS
         and linear.mode == first.mode
         and linear.biases is not None
         and linear.scales.dtype == dtype
@@ -1447,33 +1451,60 @@ def _one_row_fused_projections(linears, dtype):
         for linear in linears
     ):
         return None
+    min_gs = min(linear.group_size for linear in linears)
+    if any(linear.group_size % min_gs != 0 for linear in linears):
+        return None
+    mixed_gs = any(linear.group_size != min_gs for linear in linears)
+    if mixed_gs and first.mode != "affine":
+        return None
     cached = getattr(first, "_fused_decode_linears", None)
     if cached is None or cached[0] != _linear_ids(linears):
         weights = mx.concatenate([linear.weight for linear in linears], axis=0)
-        scales = mx.concatenate([linear.scales for linear in linears], axis=0)
-        biases = mx.concatenate([linear.biases for linear in linears], axis=0)
+        if mixed_gs:
+            scales = mx.concatenate(
+                [
+                    linear.scales
+                    if linear.group_size == min_gs
+                    else mx.repeat(linear.scales, linear.group_size // min_gs, axis=-1)
+                    for linear in linears
+                ],
+                axis=0,
+            )
+            biases = mx.concatenate(
+                [
+                    linear.biases
+                    if linear.group_size == min_gs
+                    else mx.repeat(linear.biases, linear.group_size // min_gs, axis=-1)
+                    for linear in linears
+                ],
+                axis=0,
+            )
+        else:
+            scales = mx.concatenate([linear.scales for linear in linears], axis=0)
+            biases = mx.concatenate([linear.biases for linear in linears], axis=0)
         mx.eval(weights, scales, biases)
         split_indices = []
         offset = 0
         for linear in linears:
             rows = linear.weight.shape[0]
             linear.weight = weights[offset : offset + rows]
-            linear.scales = scales[offset : offset + rows]
-            linear.biases = biases[offset : offset + rows]
+            if not mixed_gs:
+                linear.scales = scales[offset : offset + rows]
+                linear.biases = biases[offset : offset + rows]
             offset += rows
             split_indices.append(offset)
         split_indices.pop()
         mx.eval([(linear.weight, linear.scales, linear.biases) for linear in linears])
         mx.clear_cache()
-        cached = (_linear_ids(linears), weights, scales, biases, split_indices)
+        cached = (_linear_ids(linears), weights, scales, biases, split_indices, min_gs)
         first._fused_decode_linears = cached
-    _, weights, scales, biases, split_indices = cached
+    _, weights, scales, biases, split_indices, min_gs = cached
     return (
         weights,
         scales,
         biases,
         split_indices,
-        first.group_size,
+        min_gs,
         first.bits,
         first.mode,
     )
@@ -1803,6 +1834,139 @@ def _qwen4_verify(plan, inputs, cache):
         cache.record_speculative_states(1, states, state)
     cache[1] = state
     return out_rows(gated)
+
+
+def _qwen4_fused_in_proj(layer, inputs):
+    """Run the four GDN in-projections as one stacked matmul, or None."""
+    projections = (
+        layer.in_proj_qkv,
+        layer.in_proj_z,
+        layer.in_proj_b,
+        layer.in_proj_a,
+    )
+    dtype = inputs.dtype
+    fused = _one_row_fused_projections(projections, dtype)
+    if fused is None:
+        fused = _one_row_fused_dense_projections(projections, dtype)
+    if fused is None:
+        return None
+    weights, scales, biases, split_indices, group_size, bits, mode = fused
+    if mode == "dense":
+        proj = mx.matmul(inputs, weights.swapaxes(-1, -2))
+    else:
+        rows = inputs.shape[0] * inputs.shape[1]
+        k = inputs.shape[2]
+        n = int(weights.shape[0])
+        if (
+            bits == 8
+            and group_size == 64
+            and mode == "affine"
+            and 10 <= rows <= 16
+            and k % 64 == 0
+            and n % 32 == 0
+            and inputs.dtype in (mx.bfloat16, mx.float16)
+            and is_nax_available()
+        ):
+            proj = nax_skinny_qmm.skinny_qmm(
+                inputs.reshape(rows, k),
+                weights,
+                scales,
+                biases,
+                k,
+                n,
+                bits=bits,
+                group_size=group_size,
+            ).reshape(inputs.shape[0], inputs.shape[1], n)
+        else:
+            proj = mx.quantized_matmul(
+                inputs,
+                weights,
+                scales=scales,
+                biases=biases,
+                transpose=True,
+                group_size=group_size,
+                bits=bits,
+                mode=mode,
+            )
+    return proj, split_indices
+
+
+def _qwen4_verify_armed(layer, verifier, plan, inputs, cache):
+    """Fused Qwen4 verify step for armed non-row-exact blocks (6..16 rows).
+
+    Uses one stacked quantized_matmul for the in-projections and the verifier's
+    fast linear route for out_proj while keeping the single-launch fused step
+    and deferred-state rollback path.
+    """
+    (
+        in_rows,
+        _,
+        conv_w,
+        q_scale,
+        A_log,
+        dt_bias,
+        norm_w,
+        eps,
+        hk,
+        hv,
+        dk,
+        dv,
+    ) = plan
+    stacked = _qwen4_fused_in_proj(layer, inputs)
+    proj = stacked[0] if stacked is not None else in_rows(inputs)
+    steps = proj.shape[1]
+    conv_start, start = cache[0], cache[1]
+    deferred = (
+        _QWEN4_VERIFY_DEFERRED_STATES
+        and steps > 1
+        and qwen35_gdn_verify_fused.deferred_states_ready(cache, 1, steps)
+    )
+    conv_state, window, states, state, gated = qwen4_verify_step_fused(
+        proj,
+        conv_start,
+        conv_w,
+        q_scale,
+        A_log,
+        dt_bias,
+        start,
+        norm_w,
+        eps,
+        hk,
+        hv,
+        dk,
+        dv,
+        not deferred,
+    )
+    cache.record_speculative_window(0, window, 3)
+    cache[0] = conv_state
+    if deferred:
+        qwen35_gdn_verify_fused.record_deferred_states(
+            cache,
+            1,
+            start,
+            state,
+            steps,
+            functools.partial(
+                _qwen4_state_after,
+                proj,
+                conv_start,
+                conv_w,
+                q_scale,
+                A_log,
+                dt_bias,
+                start,
+                norm_w,
+                eps,
+                hk,
+                hv,
+                dk,
+                dv,
+            ),
+        )
+    else:
+        cache.record_speculative_states(1, states, state)
+    cache[1] = state
+    return verifier._linear(layer.out_proj, gated)
 
 
 def _qwen4_state_after(
@@ -2202,10 +2366,14 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                 and getattr(type(layer), "_normalize_qk", None) is sites[1]
             )
         # Qwen4 B1 rows: the fused verify reproduces the per-op path below bit
-        # for bit. Its projections run one-row qmv_fast arithmetic per row, as
-        # the verifier's do at one row and in the armed row-exact mode. The
-        # plan pins the layer geometry and weights, the state gate the inputs
-        # and both cache states.
+        # for bit at one row and in row-exact mode, and at 6..16 non-row-exact
+        # verify rows pairs the single-launch step with fast stacked projections.
+        row_exact_step = length == 1 or is_row_exact_armed()
+        armed_fast_step = (
+            not row_exact_step
+            and 6 <= length <= _QWEN4_VERIFY_MAX_ROWS
+            and is_verify_qmm_armed()
+        )
         if (
             l2_norm
             and _QWEN4_VERIFY_FUSED
@@ -2214,14 +2382,17 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             and cache.is_speculating
             and cache.lengths is None
             and 1 <= length <= _QWEN4_VERIFY_MAX_ROWS
-            and (length == 1 or is_row_exact_armed())
+            and (row_exact_step or armed_fast_step)
         ):
             plan = _qwen4_verify_plan(layer)
             # plan[2] is conv_w, which holds the layer's compute dtype.
             if plan is not None and _qwen4_verify_state_eligible(
                 layer, inputs, cache, plan[2].dtype
             ):
-                result = _qwen4_verify(plan, inputs, cache)
+                if row_exact_step:
+                    result = _qwen4_verify(plan, inputs, cache)
+                else:
+                    result = _qwen4_verify_armed(layer, verifier, plan, inputs, cache)
                 if hasattr(cache, "advance"):
                     cache.advance(length)
                     q35._qwen3_5_advance_lengths_info(cache, length)
@@ -2288,10 +2459,19 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                     l2_norm,
                 )
             return original_verify(verifier, layer, inputs, mask, cache)
-        mixed_qkv, z, b, a = verifier._linears(
-            (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a),
-            inputs,
+        stacked_in = (
+            _qwen4_fused_in_proj(layer, inputs)
+            if l2_norm and is_verify_qmm_armed() and not is_row_exact_armed()
+            else None
         )
+        if stacked_in is not None:
+            proj, split_indices = stacked_in
+            mixed_qkv, z, b, a = mx.split(proj, split_indices, axis=-1)
+        else:
+            mixed_qkv, z, b, a = verifier._linears(
+                (layer.in_proj_qkv, layer.in_proj_z, layer.in_proj_b, layer.in_proj_a),
+                inputs,
+            )
         inv = layer.head_k_dim**-0.5
         if l2_norm:
             q_scale = mx.array(inv, dtype=inputs.dtype)
@@ -2414,9 +2594,36 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             cache.advance(length)
             q35._qwen3_5_advance_lengths_info(cache, length)
         if not fused:
-            out = layer.norm(
-                out, z.reshape(inputs.shape[0], length, -1, layer.head_v_dim)
-            ).reshape(inputs.shape[0], length, -1)
+            if (
+                l2_norm
+                and getattr(layer.norm, "activation", None) == "sigmoid"
+                and layer.head_v_dim == 128
+                and layer.norm.weight.dtype == out.dtype
+            ):
+                _, norm_gate = _qwen4_prefill_kernels()
+                out = norm_gate(
+                    inputs=[
+                        mx.contiguous(out),
+                        mx.contiguous(z),
+                        layer.norm.weight,
+                        mx.array(layer.norm.eps, dtype=mx.float32),
+                    ],
+                    template=[
+                        ("T", out.dtype),
+                        ("HV", layer.num_v_heads),
+                        ("DV", layer.head_v_dim),
+                    ],
+                    grid=(32, inputs.shape[0] * length, layer.num_v_heads),
+                    threadgroup=(32, 1, 1),
+                    output_shapes=[
+                        (inputs.shape[0], length, layer.num_v_heads * layer.head_v_dim)
+                    ],
+                    output_dtypes=[out.dtype],
+                )[0]
+            else:
+                out = layer.norm(
+                    out, z.reshape(inputs.shape[0], length, -1, layer.head_v_dim)
+                ).reshape(inputs.shape[0], length, -1)
         result = verifier._linear(layer.out_proj, out)
         global _ENGAGED_LOGGED
         if not _ENGAGED_LOGGED:

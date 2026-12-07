@@ -61,6 +61,8 @@ from __future__ import annotations
 
 import mlx.core as mx
 
+from omlx.custom_kernels.nax_tiles import NAX_TILE_HEADER
+
 from .hc_projection import _HEADER as _QDOT_HEADER
 
 _KERNELS: dict[str, object] = {}
@@ -118,9 +120,22 @@ inline void hcn_load_w(
   const float s = float(scale);
   const float b = float(bias);
   uint32_t wv[NW];
-  _Pragma("clang loop unroll(full)")
-  for (int i = 0; i < NW; i++) {
-    wv[i] = ((const device uint32_t*)src)[i];
+  if (NW == 8) {
+    const uint4 v0 = ((const device uint4*)src)[0];
+    const uint4 v1 = ((const device uint4*)src)[1];
+    wv[0] = v0.x;
+    wv[1] = v0.y;
+    wv[2] = v0.z;
+    wv[3] = v0.w;
+    wv[4] = v1.x;
+    wv[5] = v1.y;
+    wv[6] = v1.z;
+    wv[7] = v1.w;
+  } else {
+    _Pragma("clang loop unroll(full)")
+    for (int i = 0; i < NW; i++) {
+      wv[i] = ((const device uint32_t*)src)[i];
+    }
   }
   if (bits == 4) {
     _Pragma("clang loop unroll(full)")
@@ -869,6 +884,197 @@ def _normed_input_sources() -> tuple[str, str]:
 
 _DOWN_NORMED_SOURCE, _UP_NORMED_SOURCE = _normed_input_sources()
 
+# Split-K 8-bit group-64 NAX down projection reading unnormed residual + inv + norm_w
+# on the fly (zero [M, K] normed DRAM traffic) and saturating all GPU cores at M=8..128.
+_DOWN_SK_Q8_SOURCE = r"""
+    using namespace metal;
+    using namespace omlx_nax;
+    using Frag = BaseNAXFrag;
+
+    constexpr int N_TILES = R / 32;
+    constexpr int GROUPS = K / 64;
+    constexpr int BM = WM * TM * 16;
+
+    const int M = x_shape[0];
+    const int gx = int(threadgroup_position_in_grid.x);
+    const int tg_n = gx % N_TILES;
+    const int tg_k = gx / N_TILES;
+    const int tg_m = int(threadgroup_position_in_grid.y);
+
+    const int sg = int(simdgroup_index_in_threadgroup);
+    const uint lane = thread_index_in_simdgroup;
+    const int sg_m = sg % WM;
+    const int sg_k = sg / WM;
+
+    const short2 coord = Frag::get_coord();
+    const int fm = coord.y;
+    const int fn = coord.x;
+    const int q4 = fn >> 2;
+
+    const int n0 = tg_n * 32;
+    const int m0 = tg_m * BM + sg_m * (TM * 16);
+
+    const device uchar* wrow[2][2];
+    const device T* srow[2][2];
+    const device T* brow[2][2];
+    OMLX_NAX_UNROLL
+    for (int f = 0; f < 2; ++f) {
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            const int n = n0 + 16 * f + fm + 8 * i;
+            wrow[f][i] = (const device uchar*)down_w + ulong(n) * K + 16 * q4;
+            srow[f][i] = down_s + ulong(n) * GROUPS;
+            brow[f][i] = down_b + ulong(n) * GROUPS;
+        }
+    }
+
+    const device T* xrow[TM][2];
+    int mrow[TM][2];
+    OMLX_NAX_UNROLL
+    for (int t = 0; t < TM; ++t) {
+        OMLX_NAX_UNROLL
+        for (int i = 0; i < 2; ++i) {
+            const int mr = min(m0 + 16 * t + fm + 8 * i, M - 1);
+            mrow[t][i] = mr;
+            xrow[t][i] = x + ulong(mr) * K + 16 * q4;
+        }
+    }
+
+    Frag::dtype_frag_t<float> acc[TM][2];
+    OMLX_NAX_UNROLL
+    for (int t = 0; t < TM; ++t) {
+        acc[t][0] = Frag::dtype_frag_t<float>(0.0f);
+        acc[t][1] = Frag::dtype_frag_t<float>(0.0f);
+    }
+
+    constexpr int G_PER_TG = GROUPS / SK_G;
+    const int g_begin = tg_k * G_PER_TG;
+    const int g_end = g_begin + G_PER_TG;
+
+    for (int g = g_begin + sg_k; g < g_end; g += SK_TG) {
+        const int stream = (g * 64) / H;
+        uint4 wv[2][2];
+        float s[2][2], b[2][2];
+        OMLX_NAX_UNROLL
+        for (int f = 0; f < 2; ++f) {
+            OMLX_NAX_UNROLL
+            for (int i = 0; i < 2; ++i) {
+                wv[f][i] = *(const device uint4*)(wrow[f][i] + 64 * g);
+                s[f][i] = float(srow[f][i][g]);
+                b[f][i] = float(brow[f][i][g]);
+            }
+        }
+        OMLX_NAX_UNROLL
+        for (int j = 0; j < 4; ++j) {
+            Frag::dtype_frag_t<T> B[2];
+            OMLX_NAX_UNROLL
+            for (int f = 0; f < 2; ++f) {
+                OMLX_NAX_UNROLL
+                for (int i = 0; i < 2; ++i) {
+                    const vec<T, 4> dv = vec<T, 4>(
+                        fma(float4(as_type<uchar4>(wv[f][i][j])), s[f][i], b[f][i])
+                    );
+                    B[f][4 * i + 0] = dv[0];
+                    B[f][4 * i + 1] = dv[1];
+                    B[f][4 * i + 2] = dv[2];
+                    B[f][4 * i + 3] = dv[3];
+                }
+            }
+            const float4 nw4 = 1.0f + float4(
+                *(const device vec<T, 4>*)(norm_w + 64 * g + 16 * q4 + 4 * j)
+            );
+            OMLX_NAX_UNROLL
+            for (int t = 0; t < TM; ++t) {
+                Frag::dtype_frag_t<T> A;
+                OMLX_NAX_UNROLL
+                for (int i = 0; i < 2; ++i) {
+                    const float iv = inv[mrow[t][i] * HC + stream];
+                    const float4 xv = float4(
+                        *(const device vec<T, 4>*)(xrow[t][i] + 64 * g + 4 * j)
+                    );
+                    const vec<T, 4> nv = vec<T, 4>(xv * iv * nw4);
+                    A[4 * i + 0] = nv[0];
+                    A[4 * i + 1] = nv[1];
+                    A[4 * i + 2] = nv[2];
+                    A[4 * i + 3] = nv[3];
+                }
+                Frag::mma(
+                    acc[t][0], acc[t][1], A, metal::false_type{},
+                    B[0], B[1], metal::true_type{}
+                );
+            }
+        }
+    }
+
+    if constexpr (SK_TG > 1) {
+        threadgroup float red[WM * (SK_TG > 1 ? SK_TG - 1 : 1) * 2 * 8 * 32];
+        OMLX_NAX_UNROLL
+        for (int t = 0; t < TM; ++t) {
+            if (sg_k > 0) {
+                OMLX_NAX_UNROLL
+                for (int f = 0; f < 2; ++f) {
+                    OMLX_NAX_UNROLL
+                    for (int e = 0; e < 8; ++e) {
+                        red[(((sg_m * (SK_TG - 1) + (sg_k - 1)) * 2 + f) * 8 + e) * 32 + lane] = acc[t][f][e];
+                    }
+                }
+            }
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+            if (sg_k == 0) {
+                for (int o = 0; o < SK_TG - 1; ++o) {
+                    OMLX_NAX_UNROLL
+                    for (int f = 0; f < 2; ++f) {
+                        OMLX_NAX_UNROLL
+                        for (int e = 0; e < 8; ++e) {
+                            acc[t][f][e] += red[(((sg_m * (SK_TG - 1) + o) * 2 + f) * 8 + e) * 32 + lane];
+                        }
+                    }
+                }
+            }
+            if (t + 1 < TM) {
+                threadgroup_barrier(mem_flags::mem_threadgroup);
+            }
+        }
+    }
+
+    if (sg_k == 0) {
+        OMLX_NAX_UNROLL
+        for (int t = 0; t < TM; ++t) {
+            OMLX_NAX_UNROLL
+            for (int i = 0; i < 2; ++i) {
+                const int r = m0 + 16 * t + fm + 8 * i;
+                if (r < M) {
+                    device float* pp = parts + (ulong(r) * SK_G + tg_k) * R + n0 + fn;
+                    OMLX_NAX_UNROLL
+                    for (int f = 0; f < 2; ++f) {
+                        *(device float4*)(pp + 16 * f) = float4(
+                            acc[t][f][4 * i + 0],
+                            acc[t][f][4 * i + 1],
+                            acc[t][f][4 * i + 2],
+                            acc[t][f][4 * i + 3]
+                        );
+                    }
+                }
+            }
+        }
+    }
+"""
+
+_REDUCE_SILU_SOURCE = r"""
+    using namespace metal;
+    const uint tid = thread_position_in_grid.x;
+    const int M = parts_shape[0];
+    if (int(tid) >= M * R) return;
+    const int r = int(tid) / R;
+    const int c = int(tid) % R;
+    const device float* p = parts + ulong(r) * SK_G * R + c;
+    float v = 0.0f;
+    _Pragma("clang loop unroll(full)")
+    for (int k = 0; k < SK_G; ++k) v += p[k * R];
+    v /= float(HC);
+    act[ulong(r) * R + c] = T(v / (1.0f + metal::exp(-v)));
+"""
+
 
 def _kernel(name, input_names, output_names, source, header):
     kernel = _KERNELS.get(name)
@@ -981,6 +1187,75 @@ def down_silu(normed, down, rows, hc, inv=None, norm_w=None):
         output_shapes=[(rows, lowrank)],
         output_dtypes=[normed.dtype],
     )[0]
+
+
+def down_silu_splitk(residual, down, rows, hc, inv, norm_w):
+    """Split-K 8-bit group-64 NAX down + SiLU reading unnormed residual on the fly."""
+    width = int(residual.shape[-1])
+    hidden = width // hc
+    lowrank = int(down.weight.shape[0])
+    groups = width // 64
+    if rows <= 16:
+        wm, tm, sk_g, sk_tg = 1, 1, 8, 2
+    elif rows <= 32:
+        wm, tm, sk_g, sk_tg = 2, 1, 8, 1
+    elif rows <= 64:
+        wm, tm, sk_g, sk_tg = 2, 2, 8, 1
+    else:
+        wm, tm, sk_g, sk_tg = 4, 1, 8, 1
+    while groups % sk_g != 0:
+        sk_g //= 2
+    if (groups // sk_g) % sk_tg != 0:
+        sk_tg = 1
+    bm = wm * tm * 16
+    nt = wm * sk_tg * 32
+    n_tiles = lowrank // 32
+    (parts,) = _kernel(
+        "omlx_qwen4_hc_verify_down_sk_q8",
+        ["x", "inv", "norm_w", "down_w", "down_s", "down_b"],
+        ["parts"],
+        _DOWN_SK_Q8_SOURCE,
+        NAX_TILE_HEADER,
+    )(
+        inputs=[residual, inv, norm_w, down.weight, down.scales, down.biases],
+        template=[
+            ("T", residual.dtype),
+            ("K", width),
+            ("H", hidden),
+            ("R", lowrank),
+            ("HC", hc),
+            ("GS", 64),
+            ("WM", wm),
+            ("TM", tm),
+            ("SK_G", sk_g),
+            ("SK_TG", sk_tg),
+        ],
+        grid=(nt * n_tiles * sk_g, (rows + bm - 1) // bm, 1),
+        threadgroup=(nt, 1, 1),
+        output_shapes=[(rows, sk_g, lowrank)],
+        output_dtypes=[mx.float32],
+    )
+    total = rows * lowrank
+    (act,) = _kernel(
+        "omlx_qwen4_hc_verify_down_reduce_silu",
+        ["parts"],
+        ["act"],
+        _REDUCE_SILU_SOURCE,
+        "",
+    )(
+        inputs=[parts],
+        template=[
+            ("T", residual.dtype),
+            ("R", lowrank),
+            ("HC", hc),
+            ("SK_G", sk_g),
+        ],
+        grid=(((total + 255) // 256) * 256, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[(rows, lowrank)],
+        output_dtypes=[residual.dtype],
+    )
+    return act
 
 
 def up_tail(act, up, normed, inj_part, rows, hc, hidden, inv=None, norm_w=None):
