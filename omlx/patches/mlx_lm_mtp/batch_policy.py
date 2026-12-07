@@ -125,6 +125,32 @@ class BatchPolicy:
             expected += reach
         return len(self.uids) * expected / median(costs)
 
+    def _plausible_unmeasured(self, depth):
+        """Whether an unmeasured depth could still beat the best measured one."""
+        if not self.standard or not self.costs:
+            return True
+        measured = [d for d, c in self.costs.items() if len(c) >= 3]
+        if not measured:
+            return True
+        best_score = max(self.score(d) for d in measured)
+        # Verify latency is concave in depth (fixed draft + launch overhead
+        # above ordinary decode), so any depth below ``ref`` costs at least the
+        # chord between ordinary decode (depth 0) and the shallowest deeper
+        # measured depth, with a 10% safety slack for timing jitter.
+        std = median(self.standard)
+        deeper = [d for d in measured if d > depth]
+        if deeper:
+            ref = min(deeper)
+            ref_cost = median(self.costs[ref])
+            floor = max(std, 0.90 * (std + max(0.0, ref_cost - std) * (depth / ref)))
+        else:
+            floor = std
+        expected = reach = 1.0
+        for probability in self.acceptance[:depth]:
+            reach *= probability
+            expected += reach
+        return len(self.uids) * expected / max(1e-6, floor) > best_score
+
     def observe_mtp(self, depth, accepted, milliseconds, *, stable):
         for position in range(depth):
             reached = sum(count >= position for count in accepted)
@@ -144,7 +170,9 @@ class BatchPolicy:
         self.costs.setdefault(depth, deque(maxlen=8)).append(max(1e-6, milliseconds))
         self.last_seen[depth] = self.elapsed_ms
         pending = [
-            d for d in range(self.max_depth, 0, -1) if len(self.costs.get(d, ())) < 3
+            d
+            for d in range(self.max_depth, 0, -1)
+            if len(self.costs.get(d, ())) < 3 and self._plausible_unmeasured(d)
         ]
         if pending:
             self.cur = pending[0]

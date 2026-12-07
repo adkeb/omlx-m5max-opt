@@ -82,6 +82,7 @@ class ContextCopy:
         self._quiet = 0
         self._wide = False
         self._wide_streak = 0
+        self._proven_wide = False
         self._cursor = -1
         self._last_proposed_end = -1
 
@@ -212,6 +213,20 @@ class ContextCopy:
                 if best_len >= min_match:
                     step = width
             take = min(limit if wide_limit is None else wide_limit, step)
+        elif (
+            self._wide_window
+            and self._proven_wide
+            and best_len >= MAX_COPY + 1
+        ):
+            # Request already proved a full-window verbatim copy earlier (e.g. an
+            # edited file). Re-enter at a wide window after an edit instead of
+            # paying an extra narrow 7-token cycle per edit boundary.
+            step = (
+                _WIDE_LADDER[1][1]
+                if best_len >= _WIDE_LADDER[1][0]
+                else MAX_COPY
+            )
+            take = min(limit if wide_limit is None else wide_limit, step)
         else:
             take = min(limit, _NARROW_COPY)
         copied = ids[best_end + 1 : best_end + 1 + take]
@@ -231,6 +246,12 @@ class ContextCopy:
         self._wide = kept_wide
         if full:
             self._wide_streak += 1
+            if drafted >= MAX_COPY:
+                self._proven_wide = True
+                if self._wide_streak < 2:
+                    self._wide_streak = 2
+            if drafted >= _WIDE_LADDER[1][1] and self._wide_streak < 3:
+                self._wide_streak = 3
         elif kept_wide:
             self._wide_streak = max(self._wide_streak, 1)
         else:
@@ -240,10 +261,20 @@ class ContextCopy:
         else:
             self._cursor = -1
         self._last_proposed_end = -1
-        if accepted:
+        # Count a copy round as a miss when nothing is accepted, or when an
+        # unproven non-clamped copy accepts <=2 tokens and under half its draft
+        # (e.g. repeated JSON schema keys whose values diverge immediately).
+        poor = not accepted or (
+            not clamped
+            and not self._proven_wide
+            and drafted >= 4
+            and accepted <= 2
+            and accepted * 2 < drafted
+        )
+        if not poor:
             self._misses = 0
             return
         self._misses += 1
         if self._misses >= _MISSES_BEFORE_QUIET:
             self._misses = 0
-            self._quiet = _QUIET_CYCLES
+            self._quiet = _QUIET_CYCLES * (2 if accepted else 1)

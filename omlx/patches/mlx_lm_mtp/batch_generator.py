@@ -4723,6 +4723,18 @@ def _context_copy_wide_cap(model: Any) -> int:
         return 255
 
 
+def _supports_batched_deferred_rollback() -> bool:
+    """True when GDN deferred-state verify commits support per-row ragged lengths."""
+    try:
+        from .. import qwen35_gdn_prework
+
+        return callable(
+            getattr(qwen35_gdn_prework, "qwen4_state_replay_chunked", None)
+        )
+    except Exception:
+        return False
+
+
 def _context_copy_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -4765,12 +4777,18 @@ def _context_copy_drafts(
     )
     max_copy = _context_copy_wide_cap(gen_batch.model)
     if batch_rows > 1:
-        # Batched verify requires per-row ragged GDN rollback (replay path, L<=32);
-        # deferred states (L>32) only commit a single shared length across rows.
-        max_copy = min(
-            31,
-            max(_context_copy.MAX_COPY, (max_copy + 1) // batch_rows - 1),
+        # Target M <= 512 total verify tokens across the cohort (matches B=1's
+        # M=512 peak while keeping multi-row edit-boundary overshoot bounded).
+        batched_cap = max(
+            _context_copy.MAX_COPY,
+            min(max_copy + 1, 512) // batch_rows - 1,
         )
+        if _supports_batched_deferred_rollback():
+            max_copy = batched_cap
+        else:
+            # Without uneven deferred rollback, batched verify must stay on the
+            # per-row GDN replay path (L <= 32).
+            max_copy = min(31, batched_cap)
     wide_cap = min(room, max_copy)
     align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
     if align > 0 and wide_cap > 0:
