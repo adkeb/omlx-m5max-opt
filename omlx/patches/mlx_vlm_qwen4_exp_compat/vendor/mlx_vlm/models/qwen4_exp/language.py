@@ -1448,7 +1448,7 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
 # Scheduling only: outputs are bit-identical.
 _EAGER_DISPATCH = True
 _EAGER_DISPATCH_MAX_ROWS = 64
-_EAGER_DISPATCH_VERIFY_MAX_ROWS = 512
+_EAGER_DISPATCH_VERIFY_MAX_ROWS = 1024
 _EAGER_DISPATCH_EVERY = 6
 _EAGER_DISPATCH_WARMUP = 2
 # The batched indexer keeps each row's completed-block bank across steps and
