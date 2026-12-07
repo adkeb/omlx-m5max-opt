@@ -1574,7 +1574,7 @@ def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -
     ):
         return False
     if b == 8 and gs == 128:
-        if m > _NAX_MMA_MAX_ROWS:
+        if m > (32 if n >= 65536 else _NAX_MMA_MAX_ROWS):
             return False
         if n >= 65536 and m >= 6:
             return True
@@ -1583,6 +1583,9 @@ def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -
         return False
     min_rows = 7 if b == 8 else nax_skinny_qmm.MIN_ROWS
     if m < min_rows:
+        return False
+    # On 8-bit gs=64 above 16 rows, stock MLX NAX QMM beats skinny_qmm by ~1.4-1.9x.
+    if b == 8 and m > _NAX_MMA_MAX_ROWS:
         return False
     return m > _NAX_MMA_MAX_ROWS or mma_eligible(M, K, N, bits, group_size, dtype)
 

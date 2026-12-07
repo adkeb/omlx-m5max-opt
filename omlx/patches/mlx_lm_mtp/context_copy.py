@@ -37,9 +37,11 @@ import numpy as np
 # (GLM-5.3's sparse caches cannot undo a longer verify block), so their copies
 # stay at 7 tokens.
 MAX_COPY = 15
+# (min_match_len, draft_tokens) ladder for consecutive 100%-accepted verbatim runs.
+_WIDE_LADDER = ((15, 15), (30, 63), (64, 127), (64, 255))
 _NARROW_COPY = 7
 _MAX_MATCH = 64
-_ENTER_MATCH = 12
+_ENTER_MATCH = 8
 _MIN_COPY = 2
 _CANDIDATES = 32
 _MISSES_BEFORE_QUIET = 4
@@ -66,7 +68,9 @@ class ContextCopy:
     ) -> None:
         """``wide_window``: the target verifies 16-row windows (MAX_COPY + 1)."""
         self._wide_window = wide_window
-        self._wide_match = MAX_COPY + 1 if wide_after_one_window else _MAX_MATCH
+        self._wide_match = (
+            _ENTER_MATCH + _NARROW_COPY if wide_after_one_window else _MAX_MATCH
+        )
         self._ids: List[int] = []
         self._sorted_keys = np.zeros(0, dtype=np.int64)
         self._sorted_ends = np.zeros(0, dtype=np.int64)
@@ -74,6 +78,7 @@ class ContextCopy:
         self._misses = 0
         self._quiet = 0
         self._wide = False
+        self._wide_streak = 0
 
     @property
     def wide_window(self) -> bool:
@@ -157,16 +162,23 @@ class ContextCopy:
             return []
         verbatim = self._wide_window and self._wide and best_len >= self._wide_match
         if verbatim:
-            take = min(limit if wide_limit is None else wide_limit, MAX_COPY)
+            step = MAX_COPY
+            max_tier = min(max(self._wide_streak, 1), len(_WIDE_LADDER))
+            for min_match, width in _WIDE_LADDER[:max_tier]:
+                if best_len >= min_match:
+                    step = width
+            take = min(limit if wide_limit is None else wide_limit, step)
         else:
             take = min(limit, _NARROW_COPY)
         copied = ids[best_end + 1 : best_end + 1 + take]
         return copied if len(copied) >= _MIN_COPY else []
 
     def observe(self, accepted: int, drafted: int) -> None:
-        """Allow a wide copy after one accepted whole; pause copies after
-        several rounds whose first token missed."""
-        self._wide = accepted == drafted
+        """Escalate wide copy ladder on consecutive full accepts; pause copies
+        after several rounds whose first token missed."""
+        full = accepted == drafted and drafted > 0
+        self._wide = full
+        self._wide_streak = (self._wide_streak + 1) if full else 0
         if accepted:
             self._misses = 0
             return

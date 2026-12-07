@@ -88,8 +88,8 @@ _QWEN4_VERIFY_ENGAGED_LOGGED = False
 # The fused verify's norm-gate stage runs step t on simdgroup t of its
 # head_v_dim // 8 = 16 simdgroups, so a window holds at most 16 rows.
 _QWEN4_VERIFY_MAX_ROWS = 16
-# The widest block the fused and replay verify commits record.
-_VERIFY_PREWORK_MAX_ROWS = 32
+# The widest block the fused, replay, and deferred-state verify commits record.
+_VERIFY_PREWORK_MAX_ROWS = 256
 _VERIFY_REJECT_DIAG = 0
 
 # mx.sum reduces a row's lane partials with simd_sum, which MLX runs in FP32
@@ -2356,6 +2356,48 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             qwen35_gdn_verify_fused.record_replay(
                 cache, 1, layer, start, rows, length, final
             )
+        elif length > 32 and qwen35_gdn_verify_fused.deferred_states_ready(cache, 1, length):
+            batch = inputs.shape[0]
+            start = cache[1]
+            if start is None:
+                start = mx.zeros(
+                    (batch, layer.num_v_heads, layer.head_v_dim, layer.head_k_dim),
+                    dtype=mx.float32,
+                )
+            out, final = q35.gated_delta_update(
+                q,
+                k,
+                v,
+                a,
+                b,
+                layer.A_log,
+                layer.dt_bias,
+                state=start,
+                use_kernel=not layer.training,
+            )
+            # Defer partial-accept replay so full accepts keep final at zero cost
+            # and M>=64 runs gated_delta_pipelined without per-token state writes.
+            qwen35_gdn_verify_fused.record_deferred_states(
+                cache,
+                1,
+                start,
+                final,
+                length,
+                lambda keep, _q=q, _k=k, _v=v, _a=a, _b=b, _l=layer, _s=start: (
+                    q35.gated_delta_update(
+                        _q[:, :keep],
+                        _k[:, :keep],
+                        _v[:, :keep],
+                        _a[:, :keep],
+                        _b[:, :keep],
+                        _l.A_log,
+                        _l.dt_bias,
+                        state=_s,
+                        use_kernel=not _l.training,
+                    )[1]
+                ),
+            )
+            cache[1] = final
         else:
             out, _ = q35.gated_delta_update(
                 q,
