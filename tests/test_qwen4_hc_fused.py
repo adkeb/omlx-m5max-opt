@@ -2030,3 +2030,51 @@ def test_q8_splitk_nax_verify_matches_reference(rows, with_write):
     assert _ulps(inj, ref_inj)[0] <= max(2 * _ulps(canon_inj, ref_inj)[0], 6)
     max_vs_canon, mean_vs_canon = _ulps(mixed, canon_mixed)
     assert max_vs_canon <= 16 and mean_vs_canon <= 0.5
+
+
+@needs_nax
+@pytest.mark.parametrize("rows", [256, 301, 512])
+@pytest.mark.parametrize("with_write", [False, True])
+@pytest.mark.parametrize("use_combine", [False, True])
+def test_q8_a8_nax_prefill_matches_reference(rows, with_write, use_combine):
+    from omlx.patches.qwen35_oq_a8 import OqA8Config, _CONFIG_ATTR
+
+    module = _qwen4_35b_q8_module(use_combine=use_combine, seed=400 + rows + int(with_write))
+    width = HC * 2048
+    x = (mx.random.normal((1, rows, width)) * 0.5).astype(mx.bfloat16)
+    write = None
+    expected_x = x
+    if with_write:
+        branch = (mx.random.normal((1, rows, 2048)) * 0.2).astype(mx.bfloat16)
+        gate = mx.random.uniform(0.0, 2.0, (1, rows, HC)).astype(mx.bfloat16)
+        write = (branch, gate)
+        expected_x = language._hc_write(x, branch, gate)
+    mx.eval(x, expected_x)
+
+    # Untagged module keeps the bitwise-exact BF16 NAX path.
+    ref = hc_fused.prefill_forward(module, x, write)
+    setattr(module, _CONFIG_ATTR, OqA8Config(min_tokens=128))
+    out = hc_fused.prefill_forward(module, x, write)
+    assert out is not None and not hc_fused._A8_NAX_BROKEN
+    mx.eval(out, ref)
+
+    if not use_combine:
+        if with_write:
+            mixed, passthrough = out
+            ref_mixed, ref_pass = ref
+            assert mx.array_equal(passthrough.view(mx.uint16), ref_pass.view(mx.uint16)).item()
+        else:
+            mixed, ref_mixed = out, ref
+    else:
+        mixed, passthrough, inj = out
+        ref_mixed, ref_pass, ref_inj = ref
+        if with_write:
+            assert mx.array_equal(passthrough.view(mx.uint16), ref_pass.view(mx.uint16)).item()
+        else:
+            assert passthrough is x
+        assert _ulps(inj, ref_inj)[0] <= 4
+
+    a, b = mixed.astype(mx.float32).reshape(-1), ref_mixed.astype(mx.float32).reshape(-1)
+    cos = float((a * b).sum() / (mx.sqrt((a * a).sum()) * mx.sqrt((b * b).sum())))
+    assert cos > 0.9998
+
