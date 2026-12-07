@@ -1,3 +1,109 @@
+<h1 align="center">oMLX — Apple M5 Max 8-bit Optimization Fork</h1>
+<p align="center">
+  <b>Pushing full 8-bit <code>Qwen4-35B-A3B</code> (58 GB) to Apple M5 Max silicon limits</b><br>
+  <b>2,119–2,229 tok/s</b> agentic decode · <b>6,574–7,429 tok/s</b> 8-bit prefill · <b>50–157 ms</b> prefix-cache TTFT · <b>3.7–3.9 s</b> cold load
+</p>
+
+<p align="center">
+  <img src="https://img.shields.io/badge/license-Apache%202.0-blue" alt="License">
+  <img src="https://img.shields.io/badge/upstream-jundot%2Fomlx%407ddbe4b-lightgrey" alt="Upstream Base">
+  <img src="https://img.shields.io/badge/platform-Apple%20M5%20Max%20NAX-black?logo=apple" alt="Apple M5 Max">
+  <img src="https://img.shields.io/badge/pytest-2%2C109%20passed-brightgreen" alt="Pytest">
+  <img src="https://img.shields.io/badge/parity-100%25%20greedy%20%26%20rollback-brightgreen" alt="Parity">
+</p>
+
+<p align="center">
+  <a href="#m5-max-8-bit-optimization-highlights">Optimization Results</a> ·
+  <a href="#technical-breakdown">Technical Breakdown</a> ·
+  <a href="#fork-quickstart">Fork Quickstart</a> ·
+  <a href="docs/m5-max-8bit-opt-report.md">Full X-Ray Report</a> ·
+  <a href="https://github.com/adkeb/omlx-m5max-opt/compare/upstream-main...main">Full Diff vs Upstream</a> ·
+  <a href="#install">Upstream oMLX Docs</a>
+</p>
+
+---
+
+## M5 Max 8-bit Optimization Highlights
+
+This repository is an independent Apple M5 Max performance-engineering fork of [`jundot/omlx`](https://github.com/jundot/omlx) (base snapshot: [`upstream-main`](https://github.com/adkeb/omlx-m5max-opt/tree/upstream-main) = `jundot/omlx@7ddbe4b`, including upstream PR [`#6026`](https://github.com/jundot/omlx/pull/6026)). Across **26 gated commits** (+15.8k / -1.1k LOC over 45 files), every change was validated by tightly interleaved ABBA benchmarks, **2,109/2,109** unit/integration tests, and **100% lossless greedy & speculative rollback parity** on an **Apple M5 Max (40-core GPU, 128 GiB LPDDR5X-9600, 578.0 GB/s idle Metal STREAM)** running full 8-bit **`Qwen4-35B-A3B-oQ8e-mtp` (58 GB) + `DFlash2`**.
+
+### Headline Benchmarks (Before → After)
+
+| Dimension | Benchmark / Metric | Upstream / Pre-Opt Baseline | **This Fork (`main`)** | Gain |
+|---|---|---:|---:|---:|
+| **Cold Load** | 58 GB model + DFlash2 cold load (direct / server) | `8.51 s` / `9.08 s` | **`3.91 s` / `3.72 s`** | **`2.18×–2.44×`** |
+| **1st-Req JIT** | Cold first-request Metal JIT TTFT (direct / server) | `806 ms` / `1,110 ms` | **`126.8 ms` / `190 ms`** | **`5.84×–6.36×`** |
+| **Partial Prefix** | `L=8192` 75%-shared prefix (`6,144/8,192`) | `0%` hit / `2,423 ms` (`2,250 ms` srv) | **`99%` / `157.1 ms`** (`74.6%` / `450 ms` srv) | **`15.4×` direct / `5.0×` srv** |
+| **Shared System** | `L=2048` Turn-1 shared system prompt (server) | `0%` hit / `470 ms` | **`98.9%` hit / `110 ms`** | **`4.27×`** |
+| **SSD Prefix Hit** | `L=8192` multi-turn Paged SSD restore / TTFT | `34.9 ms` restore / `1,740+ ms` cold | **`12.9 ms` restore / `50 ms` TTFT** | **`2.71×` restore (`34.8×` vs cold)** |
+| **Direct Prefill** | `L=2048` / `4096` / `8192` / `16384` (INT8 NAX) | `3,681` / `3,577` / `3,355` / `3,208 tok/s` | **`7,308` / `6,690` / `6,133` / `5,947 tok/s`** | **`1.83×–1.99×`** (pk **`7,429`**) |
+| **Server Prefill** | HTTP Pillar B (`L=4096` / `8192` / 5-len geomean) | `4,246` / `4,400` / `4,131 tok/s` | **`6,574` / `5,882` / `5,389 tok/s`** | **`+54.9%` @ 4k** (w/ `block=2048`) |
+| **Agentic Edit** | `agentic_big` (3,502 tok Python edit, AST+edit OK) | `756 tok/s` (`9ae4766`) / `1,194` (P1) | **`2,119–2,143` srv / `2,229 tok/s` dir** | **`2.80×` (~20× single-tok)** |
+| **Code Edit** | `agentic_edit` (Pass-2, AST+edit OK) | `~230` (`main+#6026`) / `571` (`9ae4766`) | **`815.1 tok/s`** | **`~3.5×` vs upstream** |
+| **5-Task Geomean** | `prose_zh` / `code` / `json` / `edit` / `big` | `250.45 tok/s` (`9ae4766`) / `308.47` (P1) | **`366.95 tok/s`** | **`+46.5%` (`+19.0%` vs P1)** |
+| **Batched `c=4`** | `c4_agentic` / `c4_mixed` aggregate (server) | `385` dir (CC off) / `166.3 tok/s` | **`825.4 tok/s` / `246.7 tok/s`** | **`~2.1×` agentic / `+48.3%` mixed** |
+| **Single-Tok & Wide `M`** | `M=1` / `M=512` / `M=1024` armed verify | `12.31 ms` / `1,919 ms` / OOM | **`9.17 ms` (`69.1% STR`) / `133.2 ms` / `216–238 ms`** | **`14.4×` @ `M=512` (`3,843–4,734 tok/s`)** |
+
+### End-to-End 5-Workload Decode Progression (HTTP Server, `all_valid=True`)
+
+| Workload | `9ae4766` (Pre-Swarm) | Phase-1 (`ff06a2a`) | **Phase-2 (`main`)** | Notes |
+|---|---:|---:|---:|---|
+| `prose_zh` | `103.5 tok/s` | `124.8 tok/s` | **`129.7 tok/s`** | Single-tok `M=1` down to `9.17 ms` (`109 tok/s`, `399 GB/s`) |
+| `code_scratch` | `122.1 tok/s` | `139.4 tok/s` | **`139.9 tok/s`** (Pass-1 `152.8`) | Pure non-verbatim generation |
+| `json_struct` | `180.5 tok/s` | `192.3 tok/s` | **`212.3 tok/s`** (Pass-1 **`233.1`**) | Faster DFlash2 (`4.20 → 3.17 ms`) + lower `M=8..16` verify |
+| `agentic_edit` | `571.4 tok/s` | `699.8 tok/s` | **`815.1 tok/s`** | `55` cycles (vs `74`), hits `k=511` verbatim spans |
+| `agentic_big` (3,502 tok) | `756.4 tok/s` | `1,193.6 tok/s` | **`2,118.8 tok/s`** (dir **`2,228.9`**) | `79 → 12` cycles, **0 resets**, `99.97%` copy accept |
+| **5-Workload Geomean** | **`250.45 tok/s`** | **`308.47 tok/s`** | **`366.95 tok/s`** | **`+46.5%` over pre-swarm** |
+
+---
+
+## Technical Breakdown
+
+### 1. Cold Load, Metal Pre-Wiring & Prefix/SSD Cache Engine
+- **Fixed 0% Partial-Prefix Cache Miss (`632cdb8`)**: Decoupled resident NAX Qwen4 hosts from `paged_cache_block_size = 8192` (kept only for `moe_offload_active=True`) to a `2048`-token grid, lifting `L=8192` 75%-shared prefix hits from `0% → 74.6–99%` (`2,423 → 157 ms` direct, `2,250 → 450 ms` server) with zero prefill throughput loss. Enabled Turn-1 substantial system-prefix capture (`>= 512` chars) to fix `L=2048 HOT_SYS` (`0% → 98.9%`).
+- **Direct-Scatter Presized Restore & Parallel SSD I/O (`923c8d2`, `3224fad`)**: Replaced serial per-tensor `mx.eval` loops with batched `mx.eval` + 8-thread GIL-releasing NumPy scatter straight into final pre-sized `QSAKVCache`/`KVCache` Metal buffers (eliminating `mx.concatenate` and `_reserve_prefill_capacity` double-copy), added header-only parallel SSD scanning (`4.6×`), non-blocking macOS `F_RDADVISE` warming, split-GDN placeholder skipping, and a bounded Hot-RAM GDN sidecar LRU. Cut `L=8192` SSD restore `34.9 → 12.9 ms` (`2.71×`), Hot store `65.3 → 14.3 ms` (`4.55×`), and server `SSD_MT` TTFT to **`50 ms`**.
+- **2.2×–2.4× Faster Cold Load & 6× Faster 1st-Token JIT (`1557db2`)**: Pre-wired Metal wired limit before weight allocation (eliminating retroactive 58 GB wiring on Request 1), deduplicated lazy weight materialization in 4 GiB / 512-array batches (`5.72 → 2.80 s`), overlapped CPU `load_processor` + background `F_RDADVISE`, and shared immutable `tiktoken` vocab tables while still deep-copying Rust HF `RefCell` tokenizers (`copy.deepcopy`: `511 → 2.3 ms`, **221×**).
+
+### 2. M5 Max INT8 NAX Prefill Stack (`98/520 → 510+/520` A8 Coverage)
+- **Zero-Spill `32×32×32` & `16×32×32` INT8 NAX GEMMs for `gs=64` & `gs=128` (`ebe19e8`, `90a5289`, `c1dd9ff`)**: Unblocked all `gs=128` projections (`30× GDN out_proj`, `30× GDN in_proj_z`, `9× GDN in_proj_qkv`, `40× shared_expert`, `QSA o_proj/index_qk`) that previously fell back to BF16 (~58 TFLOP/s ceiling). Added 1-launch natural Stage A (`oq_a8_stage_a_fast`), shared Stage A across multi-output blocks, zero-copy strided GDN `norm_gate + SA128` and QSA `sigmoid_gate + SA` (`X_IS_BHLD=1` skipping Chunk-0 transposes).
+- **Fused Routed MoE INT8 NAX Pair (`11cf5f7`)**: Fused `gate_up + SwiGLU + GS64 Stage A` directly into quantized sorted activations feeding `16×32×32` INT8 NAX `down_proj` (reusing `(tiles, tile_count)` scan, adaptive `BM=64` at `L>=3072`), eliminating ~5.4 GB of intermediate BF16 buffers per 8k prefill (`40× MoE @ 8k`: `706 → 442 ms`, **1.60×**).
+- **3-Stage Register-Resident-`S` NAX Chunked WY GDN Prefill (`c61251c`)**: Keeps FP32 recurrence state `S` permanently in cooperative tensor registers across `C=64` chunks, eliminating the 134 MB/layer `S_all` buffer with bit-exact chunk-boundary splits (`30× GDN recurrence @ 8k`: `283 → 99.6 ms`, **2.84×**; full `30× GDN`: `907 → 421 ms`, **2.16×**).
+- **2-Query Packed QSA Sparse NAX (`bff675b`) & 81× HC INT8 NAX (`f92c472`)**: Packed adjacent query pairs `(2p, 2p+1)` into rows `0..7` and `8..15` of the `16×32×32` NAX tile for `GQA<=8` (`worst_ulp <= 1.0`, `99.92%+` bit-identical; `10× QSA sparse @ 8k`: `335 → 198 ms`, **1.70×**); added runtime-`M` zero-JIT INT8 NAX prefill across all 81 Hyper-Connection blocks (`373 → 257 ms`, **1.45×**).
+
+### 3. Bandwidth-Roofline Decode & Wide-`M` Kernel Fusion (`M=1..1024`)
+- **Per-Op DRAM Bandwidth Saturation (`a585ef2..ff06a2a`)**: Extended `nax_skinny_qmm` to 8-bit `gs=128` & `M=7..8` (PR `#6026`), built 4–5 launch/layer Split-K direct-register `uint4` NAX MoE (`qwen35_moe_splitk_nax.py`) + 0-ULP grouped verify `gate+up` (`M=5..10`), unified `30/30` mixed-GS GDN verify plans with single-launch fused verify & pending partial-accept replay, fixed sparse QSA rank-3/rank-2 dispatch (`3.45×` faster `10× QSA @ kv=3584`), added Split-K NAX 81× HC (`M>=8`), and fused Metal PLE (`2.0–2.4×`, bit-exact). Individual memory-bound ops hit **94–99.7% STREAM** (`lm_head`), **78–89% idle / ~85–94% live STREAM** (`40× MoE`), and **86% STREAM** (`30× GDN`), pushing whole-model `M=1` down to **`9.17 ms` (69.1% of 578 GB/s STREAM)**.
+- **Wide-`M` (`M=512 / 1024`) Verify Unblock & Exact-Argmax `lm_head` Margin-Rescore (`5a9f43c`, `90a5289`, `fb33a1f`)**: Raised `_VERIFY_PREWORK_MAX_ROWS` & `_EAGER_DISPATCH_VERIFY_MAX_ROWS` to `1024` with runtime `S_rt` (eliminating the 32 GB `1,919 ms` cliff at `M=512` → **`133.2 ms` = `3,843 tok/s` ceiling**, **`14.4×` faster**; `M=1024` **`216–238 ms` = `4,296–4,734 tok/s`**), added `B>1` uneven-accept batched deferred rollback, and implemented **100%-exact-argmax `lm_head` A8 Margin-Rescore** (`32×32×32` INT8 NAX + 4×-unrolled top-2 margin scan `<0.50` + zero-copy in-place exact BF16 rescore on ~3% ambiguous rows: **`0 / 2,048` argmax flips across 4 domains**, `1.28× @ M=512`, `1.49× @ M=1024`).
+
+### 4. Lossless Speculative Decoding, `ContextCopy` Turbo & Zero-Bubble Host Pipeline
+- **Zero-Bubble Host & Singleton Ragged Emit (`89590c2`, `2dd6678`, `504aa4f`)**: Eliminated lazy-slice `drafts[k].item()` GPU stalls behind async `_predraft` (`1.63 ms → 0.0085 ms`), added single-pass GDN `"window"` speculation commits, compiled uniform batched DFlash2 (`4.20 → 3.17 ms`), skipped `(B, L, V)` `logsumexp` on greedy `M>=6` verify, and added opt-in singleton ragged emit + O(N) `RequestOutputCollector` drain (compressing host GAP to **1.2%–3.1%** of wall time).
+- **`ContextCopy` Continuation Cursor, `M=512` Ladder & `B>1` Batched Unlock (`d40d3a2`, `1c2585b`, `4e5b889`)**: Added continuation cursor + `_DEEP_MATCH=512` tie-break (fixing 19× verbatim resets on multi-copy files), `15 → 63 → 255 → 511` ladder, `--no-cache` boundary-alignment guard, proven-verbatim fast re-entry, poor-copy backoff, and concave-floor `BatchPolicy` sweep pruning. Re-enabled `ContextCopy` for `B>1` block drafters with `BatchPolicy.inherit_shrunk` and batched uneven rollback up to `B4_d127`, driving `agentic_big` to **`2,119–2,229 tok/s`** and `c4_agentic` to **`825.4 tok/s`**.
+
+> **Verification & Hardware Discipline**: Every patch passed full unit suites (**2,109 passed, 6 skipped, 0 failed** across 23 suites), canonical `per-m` `M=4` 0-ULP row-exact + `4/4` rollback parity, and `all_valid=True` end-to-end AST/edit checks. Approaches that lost on live M5 Max silicon were empirically rejected and never merged (elastic `b=12/16` DFlash2 `-0.91%`, 4-bit drafter `lm_head` `-0.6..1.6%` accept, `M=512` HC A8 verify `1.17%` argmax flips, built-in MTP head `0.70×` vs DFlash2, pos-0 micro-trees on 256-expert MoE, and 2/3-launch `uint4` HC at `M<=7`).
+
+---
+
+## Fork Quickstart
+
+```bash
+git clone https://github.com/adkeb/omlx-m5max-opt.git
+cd omlx-m5max-opt
+
+# Option A: Launch headless server using bundled oMLX.app Python runtime (no Xcode needed)
+./scripts/start-qwen4-8bit-opt.sh
+
+# Option B: Standard editable source install (requires full Xcode for native Metal kernels)
+make install
+omlx serve --model-dir ~/.omlx/models --port 8000
+```
+
+- **Full Engineering Report & Per-Op X-Ray Tables**: [`docs/m5-max-8bit-opt-report.md`](docs/m5-max-8bit-opt-report.md)
+- **8-bit Uncensored Rank-2 APFS CoW Editor** (zero weight duplication, ~9.3 s on M5 Max GPU): [`scripts/edit_oq8e.py`](scripts/edit_oq8e.py)
+- **Complete Commit & Diff View vs Upstream `jundot/omlx@7ddbe4b`**: [`upstream-main...main`](https://github.com/adkeb/omlx-m5max-opt/compare/upstream-main...main)
+
+---
+
+<!-- Upstream oMLX README preserved below -->
+
 <p align="center">
   <picture>
     <source media="(prefers-color-scheme: dark)" srcset="docs/images/icon-rounded-dark.svg" width="140">
