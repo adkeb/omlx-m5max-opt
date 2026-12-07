@@ -25,35 +25,60 @@
 
 ## M5 Max 8-bit Optimization Highlights
 
-This repository is an independent Apple M5 Max performance-engineering fork of [`jundot/omlx`](https://github.com/jundot/omlx) (base snapshot: [`upstream-main`](https://github.com/adkeb/omlx-m5max-opt/tree/upstream-main) = `jundot/omlx@7ddbe4b`, including upstream PR [`#6026`](https://github.com/jundot/omlx/pull/6026)). Across **26 gated commits** (+15.8k / -1.1k LOC over 45 files), every change was validated by tightly interleaved ABBA benchmarks, **2,109/2,109** unit/integration tests, and **100% lossless greedy & speculative rollback parity** on an **Apple M5 Max (40-core GPU, 128 GiB LPDDR5X-9600, 578.0 GB/s idle Metal STREAM)** running full 8-bit **`Qwen4-35B-A3B-oQ8e-mtp` (58 GB) + `DFlash2`**.
+This repository is an independent Apple M5 Max performance-engineering fork of [`jundot/omlx`](https://github.com/jundot/omlx), branched from exact upstream commit [`upstream-main`](https://github.com/adkeb/omlx-m5max-opt/tree/upstream-main) (`jundot/omlx@7ddbe4b`, including PR [`#6026`](https://github.com/jundot/omlx/pull/6026)). Across **26 gated commits** (`+15.8k / -1.1k` LOC across 45 files), every optimization was validated by **2,109/2,109** unit/integration tests and **100% lossless greedy & speculative rollback parity**.
 
-### Headline Benchmarks (Before → After)
+All headline tables below compare **stock upstream `jundot/omlx@7ddbe4b`** (with identical native compiled `.so/.metallib` Metal kernels) directly against **this fork (`main`)** using the exact same 3-pillar + `per-m` benchmark harness on an **Apple M5 Max (40-core GPU, 128 GiB LPDDR5X-9600, `578.0 GB/s` idle Metal STREAM)** running full 8-bit **`Qwen4-35B-A3B-oQ8e-mtp` (58 GB) + `DFlash2`**.
 
-| Dimension | Benchmark / Metric | Upstream / Pre-Opt Baseline | **This Fork (`main`)** | Gain |
+### Headline Benchmarks: Stock Upstream `jundot/omlx@7ddbe4b` → This Fork (`main`)
+
+| Dimension | Benchmark / Metric | Upstream `jundot/omlx@7ddbe4b` | **This Fork (`main`)** | Speedup vs Upstream |
 |---|---|---:|---:|---:|
-| **Cold Load** | 58 GB model + DFlash2 cold load (direct / server) | `8.51 s` / `9.08 s` | **`3.91 s` / `3.72 s`** | **`2.18×–2.44×`** |
-| **1st-Req JIT** | Cold first-request Metal JIT TTFT (direct / server) | `806 ms` / `1,110 ms` | **`126.8 ms` / `190 ms`** | **`5.84×–6.36×`** |
-| **Partial Prefix** | `L=8192` 75%-shared prefix (`6,144/8,192`) | `0%` hit / `2,423 ms` (`2,250 ms` srv) | **`99%` / `157.1 ms`** (`74.6%` / `450 ms` srv) | **`15.4×` direct / `5.0×` srv** |
-| **Shared System** | `L=2048` Turn-1 shared system prompt (server) | `0%` hit / `470 ms` | **`98.9%` hit / `110 ms`** | **`4.27×`** |
-| **SSD Prefix Hit** | `L=8192` multi-turn Paged SSD restore / TTFT | `34.9 ms` restore / `1,740+ ms` cold | **`12.9 ms` restore / `50 ms` TTFT** | **`2.71×` restore (`34.8×` vs cold)** |
-| **Direct Prefill** | `L=2048` / `4096` / `8192` / `16384` (INT8 NAX) | `3,681` / `3,577` / `3,355` / `3,208 tok/s` | **`7,308` / `6,690` / `6,133` / `5,947 tok/s`** | **`1.83×–1.99×`** (pk **`7,429`**) |
-| **Server Prefill** | HTTP Pillar B (`L=4096` / `8192` / 5-len geomean) | `4,246` / `4,400` / `4,131 tok/s` | **`6,574` / `5,882` / `5,389 tok/s`** | **`+54.9%` @ 4k** (w/ `block=2048`) |
-| **Agentic Edit** | `agentic_big` (3,502 tok Python edit, AST+edit OK) | `756 tok/s` (`9ae4766`) / `1,194` (P1) | **`2,119–2,143` srv / `2,229 tok/s` dir** | **`2.80×` (~20× single-tok)** |
-| **Code Edit** | `agentic_edit` (Pass-2, AST+edit OK) | `~230` (`main+#6026`) / `571` (`9ae4766`) | **`815.1 tok/s`** | **`~3.5×` vs upstream** |
-| **5-Task Geomean** | `prose_zh` / `code` / `json` / `edit` / `big` | `250.45 tok/s` (`9ae4766`) / `308.47` (P1) | **`366.95 tok/s`** | **`+46.5%` (`+19.0%` vs P1)** |
-| **Batched `c=4`** | `c4_agentic` / `c4_mixed` aggregate (server) | `385` dir (CC off) / `166.3 tok/s` | **`825.4 tok/s` / `246.7 tok/s`** | **`~2.1×` agentic / `+48.3%` mixed** |
-| **Single-Tok & Wide `M`** | `M=1` / `M=512` / `M=1024` armed verify | `12.31 ms` / `1,919 ms` / OOM | **`9.17 ms` (`69.1% STR`) / `133.2 ms` / `216–238 ms`** | **`14.4×` @ `M=512` (`3,843–4,734 tok/s`)** |
+| **Verify Bandwidth (`M=128`)** | Armed verify latency & DRAM %STREAM | `1,527.8 ms` (`2.0%` STR) | **`57.83 ms`** (**`53.7%` STR**) | **`26.42×` faster** |
+| **Verify Bandwidth (`M=64`)** | Armed verify latency & DRAM %STREAM | `534.4 ms` (`4.5%` STR) | **`41.81 ms`** (**`57.9%` STR**) | **`12.78×` faster** |
+| **Verify Bandwidth (`M=32`)** | Armed verify latency & DRAM %STREAM | `245.9 ms` (`7.4%` STR) | **`29.61 ms`** (**`61.0%` STR**) | **`8.30×` faster** |
+| **Wide Verify (`M=512/1024`)** | Deferred-state wide verify ceiling | OOM / unusable (`>3 s`) | **`133.2 ms` (`3,843 tok/s`) / `216–238 ms` (`4,734 tok/s`)** | **Unlocked OOM-free** |
+| **Agentic Big Edit (E2E)** | 3,502-tok 440-line Python edit (HTTP Server, AST+edit OK) | `247.2 tok/s` (`14.17 s`) | **`2,118.8 tok/s`** (`1.65 s`; dir **`2,228.9`**) | **`8.57×` HTTP (`9.02×` dir)** |
+| **Agentic Edit (E2E)** | 1,906-tok targeted edit (HTTP Server, AST+edit OK) | `225.4 tok/s` (`8.45 s`) | **`815.1 tok/s`** | **`3.62×` faster** |
+| **Batched `c=4` Agentic** | 4 concurrent 1,024-tok edits (HTTP Server) | `211.7 tok/s` (`19.35 s`) | **`825.4 tok/s`** (`4.96 s`) | **`3.90×` faster** |
+| **5-Workload Geomean** | `prose_zh` / `code` / `json` / `edit` / `big` (Pass-2 HTTP) | `158.66 tok/s` | **`366.95 tok/s`** | **`2.31×` (+131.3%)** |
+| **Batched `c=4` Mixed** | 4 mixed concurrent tasks (HTTP Server) | `151.3 tok/s` (`med 45.4`) | **`246.7 tok/s`** (`med 89.4`) | **`1.63×` (+63.1%)** |
+| **Single-Tok Decode (`M=1`)** | Armed decode forward & %STREAM | `13.13 ms` (`48.2%` STR) | **`9.17 ms`** (**`69.1%` STR**, `399 GB/s`) | **`1.43×` faster** |
+| **Cold Model Load** | 58 GB model + DFlash2 server boot (idle) | `8.19 s` (`7.85–8.00 s` A/B) | **`3.72 s`** (direct `3.91 s`) | **`2.20×` faster** |
+| **1st-Req Metal JIT** | Cold first-request TTFT (HTTP Server) | `680 ms` | **`190 ms`** (direct `126.8 ms`) | **`3.58×` faster** |
+| **Shared System Prefix** | `L=2048` Turn-1 shared system (`HOT_SYS`, HTTP Server) | `0.0%` hit / `450 ms` | **`98.9%` hit / `110 ms`** | **`4.09×` faster** |
+| **Partial Prefix Hit** | `L=8192` 75%-shared (`HOT_P75`, HTTP Server) | `0.0%` hit / `1,390 ms` | **`74.6%` hit / `450 ms`** (dir `157 ms`) | **`3.09×` HTTP (`15.4×` dir)** |
+| **Hot & SSD Cache Restore** | `L=8192` `HOT_MT` / 5-req SSD `reconstruct_cache` / `SSD_MT` TTFT | `22.3 ms` / `145.2 ms` / `80 ms` | **`6.2 ms` / `77.8 ms` / `50 ms`** (`30.4×` vs cold) | **`3.60×` Hot / `1.87×` SSD** |
+| **HTTP Server Prefill** | `L=512..16384` geomean (`L=4096` / `8192` / `16384`) | `4,606` (`5,495` / `4,985` / `4,558 tok/s`) | **`5,389`** (**`6,574` / `5,882` / `5,575 tok/s`**) | **`1.17×–1.22×`** (w/ `block=2048`) |
+| **Sparse QSA Attention** | `M=16, kv_len=3584` (above 2048 sparse budget) | `80.36 ms` | **`30.80 ms`** | **`2.61×` faster** |
 
-### End-to-End 5-Workload Decode Progression (HTTP Server, `all_valid=True`)
+### End-to-End 5-Workload & Concurrent `c=4` Decode Progression (HTTP Server, `all_valid=True`)
 
-| Workload | `9ae4766` (Pre-Swarm) | Phase-1 (`ff06a2a`) | **Phase-2 (`main`)** | Notes |
-|---|---:|---:|---:|---|
-| `prose_zh` | `103.5 tok/s` | `124.8 tok/s` | **`129.7 tok/s`** | Single-tok `M=1` down to `9.17 ms` (`109 tok/s`, `399 GB/s`) |
-| `code_scratch` | `122.1 tok/s` | `139.4 tok/s` | **`139.9 tok/s`** (Pass-1 `152.8`) | Pure non-verbatim generation |
-| `json_struct` | `180.5 tok/s` | `192.3 tok/s` | **`212.3 tok/s`** (Pass-1 **`233.1`**) | Faster DFlash2 (`4.20 → 3.17 ms`) + lower `M=8..16` verify |
-| `agentic_edit` | `571.4 tok/s` | `699.8 tok/s` | **`815.1 tok/s`** | `55` cycles (vs `74`), hits `k=511` verbatim spans |
-| `agentic_big` (3,502 tok) | `756.4 tok/s` | `1,193.6 tok/s` | **`2,118.8 tok/s`** (dir **`2,228.9`**) | `79 → 12` cycles, **0 resets**, `99.97%` copy accept |
-| **5-Workload Geomean** | **`250.45 tok/s`** | **`308.47 tok/s`** | **`366.95 tok/s`** | **`+46.5%` over pre-swarm** |
+| Workload | Upstream `7ddbe4b` | Phase-1 (`ff06a2a`) | **Phase-2 (`main`)** | Gain vs Upstream `7ddbe4b` |
+|---|---:|---:|---:|---:|
+| `prose_zh` (Pass-2) | `98.4 tok/s` | `124.8 tok/s` | **`129.7 tok/s`** | **`1.32×`** (`+31.8%`) |
+| `code_scratch` (Pass-2 / Pass-1) | `118.1` / `143.1 tok/s` | `139.4` / `152.1 tok/s` | **`139.9` / `152.8 tok/s`** | **`1.18×`** (`+18.5%`) |
+| `json_struct` (Pass-2 / Pass-1) | `155.3` / `181.1 tok/s` | `192.3` / `204.2 tok/s` | **`212.3` / `233.1 tok/s`** | **`1.37×`** (`+36.7%`) |
+| `agentic_edit` (1,906 tok, AST+edit OK) | `225.4 tok/s` | `699.8 tok/s` | **`815.1 tok/s`** | **`3.62×`** (`+261.6%`) |
+| `agentic_big` (3,502 tok, AST+edit OK) | `247.2 tok/s` | `1,193.6 tok/s` | **`2,118.8 tok/s`** (dir `2,228.9`) | **`8.57×`** (`14.17 s → 1.65 s`) |
+| **5-Workload Pass-2 Geomean** | **`158.66 tok/s`** | **`308.47 tok/s`** | **`366.95 tok/s`** | **`2.31×`** (`+131.3%`) |
+| `c=4` Batched Mixed (`4×256` tok) | `151.3 tok/s` | — | **`246.7 tok/s`** (`med 89.4`) | **`1.63×`** (`+63.1%`) |
+| `c=4` Batched Agentic (`4×1,024` tok) | `211.7 tok/s` | — | **`825.4 tok/s`** (`4.96 s`) | **`3.90×`** (`19.35 s → 4.96 s`) |
+
+### Per-`M` Armed Verify Latency & Hardware DRAM Bandwidth (`578.0 GB/s` Idle STREAM)
+
+| `M` | Upstream `7ddbe4b` (`%STREAM`) | **This Fork (`main`, `%STREAM`)** | Speedup vs Upstream | `ms/tok` (Ceiling) |
+|---:|---:|---:|---:|---:|
+| **`1`** | `13.13 ms` (`278.8 GB/s`, `48.2%`) | **`9.17 ms`** (`399.4 GB/s`, **`69.1%`**) | **`1.43×`** | `9.17` (`109 tok/s`) |
+| **`4`** | `24.22 ms` (`212.0 GB/s`, `36.7%`) | **`13.58 ms`** (`378.5 GB/s`, **`65.5%`**) | **`1.78×`** | `3.40` (`295 tok/s`) |
+| **`8`** | `36.67 ms` (`179.6 GB/s`, `31.1%`) | **`17.82 ms`** (`368.8 GB/s`, **`63.8%`**) | **`2.06×`** | `2.23` (`449 tok/s`) |
+| **`16`** | `62.85 ms` (`124.8 GB/s`, `21.6%`) | **`22.57 ms`** (`346.2 GB/s`, **`59.9%`**) | **`2.78×`** | `1.41` (`709 tok/s`) |
+| **`32`** | `245.89 ms` (`42.5 GB/s`, `7.4%`) | **`29.61 ms`** (`352.5 GB/s`, **`61.0%`**) | **`8.30×`** | `0.93` (`1,081 tok/s`) |
+| **`64`** | `534.43 ms` (`26.2 GB/s`, `4.5%`) | **`41.81 ms`** (`334.9 GB/s`, **`57.9%`**) | **`12.78×`** | `0.65` (`1,531 tok/s`) |
+| **`128`** | `1,527.81 ms` (`11.7 GB/s`, `2.0%`) | **`57.83 ms`** (`310.5 GB/s`, **`53.7%`**) | **`26.42×`** | `0.45` (`2,213 tok/s`) |
+| **`256`** | *(OOM / unusable)* | **`86.02 ms`** (`262.1 GB/s`, `45.3%`) | **Unlocked** | `0.34` (`2,976 tok/s`) |
+| **`512`** | *(OOM / unusable)* | **`133.23 ms`** (`min 128.94 ms`) | **Unlocked** | `0.26` (**`3,843 tok/s`**) |
+| **`1024`** | *(OOM / unusable)* | **`238.34 ms`** (`min 216.32 ms`) | **Unlocked** | `0.23` (**`4,296–4,734 tok/s`**) |
+| **Sparse QSA** (`M=16, kv=3584`) | `80.36 ms` | **`30.80 ms`** | **`2.61×`** | — |
 
 ---
 
