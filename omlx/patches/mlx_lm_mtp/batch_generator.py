@@ -4698,6 +4698,22 @@ def _tokens_to_commit_boundary(gen_batch):
     return align - len(gen_batch.tokens[0]) % align if align > 0 else 0
 
 
+def _context_copy_wide_cap(model: Any) -> int:
+    """Maximum copied drafts one verify window can take inside fast verify."""
+    cap = _max_verify_rows(model)
+    if cap is not None:
+        return max(0, cap - 1)
+    if not _row_exact_verify(model):
+        return _context_copy.MAX_COPY
+    try:
+        from .. import qwen35_gdn_prework
+
+        prework_max = int(getattr(qwen35_gdn_prework, "_VERIFY_PREWORK_MAX_ROWS", 256))
+        return max(_context_copy.MAX_COPY, prework_max - 1)
+    except Exception:
+        return 255
+
+
 def _context_copy_drafts(
     gen_batch: Any,
     state: _MtpState,
@@ -4736,14 +4752,27 @@ def _context_copy_drafts(
     room = (
         gen_batch.max_tokens[0] - gen_batch._num_tokens[0] - len(committed_ids) - 1
     )
+    wide_cap = min(room, _context_copy_wide_cap(gen_batch.model))
+    align = int(getattr(gen_batch.model, "_omlx_mtp_commit_align", 0) or 0)
+    if align > 0 and wide_cap > 0:
+        next_to_boundary = (
+            align - (len(gen_batch.tokens[0]) + len(committed_ids)) % align
+        )
+        if 0 < next_to_boundary <= wide_cap:
+            floor = (
+                min(room, block)
+                if block is not None
+                else min(room, _context_copy._NARROW_COPY)
+            )
+            wide_cap = max(floor, next_to_boundary - 1)
     if block is None and _dspark_host(gen_batch.model) is not None:
         # Copies verify in DSpark's window sizes, and only a copy that fills
         # the block replaces it: DSpark already drafts repeated text accurately.
         block = state.depth
     if block is None:
-        return copier.propose(room)
+        return copier.propose(min(room, wide_cap))
     if copier.wide_window:
-        copied = copier.propose(min(room, block), wide_limit=room)
+        copied = copier.propose(min(room, block), wide_limit=wide_cap)
         if len(copied) > block:
             return copied
     else:
@@ -5124,7 +5153,10 @@ def _run_verify_cycle_chain(
         state.stats.copy_cycles += 1
         state.stats.copy_drafted += k
         state.stats.copy_accepted += m
-        state.context_copy.observe(m, k)
+        if m < m_gpu:
+            state.context_copy.observe(m, k, clamped=True)
+        else:
+            state.context_copy.observe(m, k)
     else:
         # A batch policy can lower state.depth below the drafts a row holds.
         depth = max(state.depth, k)
