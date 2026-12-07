@@ -296,3 +296,27 @@ def test_q8a8_nax_32_gs128_act_modes_and_coal_store(coal_store, act_gs):
         ).item()
     )
     assert cos >= 0.9999, (coal_store, act_gs, cos)
+
+
+@needs_nax
+def test_lm_head_exact_margin_rescore_preserves_argmax_and_degenerate_fallback():
+    mx.random.seed(123)
+    m, k, n = 512, 256, 4096
+    x = (mx.random.normal((m, k)) * 0.35).astype(mx.bfloat16)
+    w_f = (mx.random.normal((n, k)) * 0.08).astype(mx.bfloat16)
+    wq, sc, bi = mx.quantize(w_f, group_size=128, bits=8, mode="affine")
+    ref = mx.quantized_matmul(
+        x, wq, scales=sc, biases=bi, transpose=True, group_size=128, bits=8, mode="affine"
+    )
+    got = nsq.q8a8_lm_head_exact_rescore(x, wq, sc, bi, k, n, group_size=128, margin=0.50)
+    mx.eval(ref, got)
+    assert got.shape == ref.shape and got.dtype == ref.dtype
+    assert mx.array_equal(mx.argmax(got, axis=-1), mx.argmax(ref, axis=-1)).item()
+    # Degenerate zero-input fallback: > M/4 rows ambiguous -> exact BF16 match.
+    xz = mx.zeros((64, k), dtype=mx.bfloat16)
+    ref_z = mx.quantized_matmul(
+        xz, wq, scales=sc, biases=bi, transpose=True, group_size=128, bits=8, mode="affine"
+    )
+    got_z = nsq.q8a8_lm_head_exact_rescore(xz, wq, sc, bi, k, n, group_size=128, margin=0.50)
+    mx.eval(ref_z, got_z)
+    assert mx.array_equal(got_z, ref_z).item()

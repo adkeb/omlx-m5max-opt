@@ -1372,6 +1372,9 @@ def apply_qwen35_moe_routed_decode_patch() -> bool:
                 y_sk = routed_splitk_nax(self, x)
                 if y_sk is not None:
                     return y_sk
+                y = routed_verify_window(self, x)
+                if y is not None:
+                    return y.reshape(x.shape)
         if plan is None or not router_eligible(x, self.num_experts):
             return orig_call(self, x)
         shared = shared_gate = None

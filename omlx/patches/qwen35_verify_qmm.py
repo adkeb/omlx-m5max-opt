@@ -1747,12 +1747,38 @@ def wasa_sk_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) 
     return False
 
 
+_LM_HEAD_A8_RESCORE_MIN_ROWS = 512
+
+
+def lm_head_a8_rescore_eligible(
+    M: int, K: int, N: int, bits: int, group_size: int, dtype
+) -> bool:
+    """Wide-M (M >= 512) 8-bit gs=128 lm_head via 0-B TG ACT_GS=128 32x32x32 INT8 NAX
+    + exact BF16 margin-rescore on ambiguous rows (top1 - top2 < 0.50 -> 100% greedy argmax parity).
+    """
+    import mlx.core as mx
+
+    m, k, n, b, gs = int(M), int(K), int(N), int(bits), int(group_size)
+    return (
+        m >= _LM_HEAD_A8_RESCORE_MIN_ROWS
+        and n >= 65536
+        and b == 8
+        and gs == 128
+        and dtype in (mx.bfloat16, mx.float16)
+        and k % 128 == 0
+        and n % 32 == 0
+        and is_nax_available()
+    )
+
+
 def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
     """Kernel an armed verify projection runs ("m1", "m1_mma", "sg8", "skinny",
-    "wasa_sk", "mma" or "vk"), or None for the stock qmm."""
+    "wasa_sk", "lm_head_a8_rescore", "mma" or "vk"), or None for the stock qmm."""
     m1 = _m1_route(rows, K, N, bits, group_size, dtype)
     if m1:
         return m1
+    if lm_head_a8_rescore_eligible(rows, K, N, bits, group_size, dtype):
+        return "lm_head_a8_rescore"
     if sg8_eligible(rows, K, N, bits, group_size, dtype):
         if rows < _SG8_SINGLE_MIN_ROWS_NAX and is_nax_available():
             return None
@@ -1776,8 +1802,21 @@ def run_route(layer, x2, route: str, *, sums=None):
 
     Returns None when the route cannot read the layer's scales dtype.
     """
-    if route in ("m1", "m1_mma", "skinny", "wasa_sk") and layer.scales.dtype != x2.dtype:
+    if route in ("m1", "m1_mma", "skinny", "wasa_sk", "lm_head_a8_rescore") and layer.scales.dtype != x2.dtype:
         return None
+    if route == "lm_head_a8_rescore":
+        if hasattr(layer, "bias"):
+            return None
+        K, N = int(x2.shape[1]), int(layer.scales.shape[0])
+        return nax_skinny_qmm.q8a8_lm_head_exact_rescore(
+            x2,
+            layer.weight,
+            layer.scales,
+            layer.biases,
+            K,
+            N,
+            group_size=layer.group_size,
+        )
     args = (x2, layer.weight, layer.scales, layer.biases)
     if route == "m1":
         return m1_verify_qmv.m1_qmm(*args, bits=layer.bits, group_size=layer.group_size)

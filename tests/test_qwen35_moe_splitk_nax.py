@@ -309,3 +309,16 @@ def test_row_exact_verify_stays_bit_identical_to_decode():
             qwen35_verify_qmm.set_verify_qmm_armed(False)
         mx.eval(ref, got)
         assert mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item()
+
+
+def test_non_verify_multi_row_takes_bit_exact_routed_window():
+    """Non-verify multi-row MoE (M=2..10, e.g. short prompt chunks / capture without
+    drafter) routes through bit-exact routed_verify_window instead of stock gather_qmm."""
+    block = _make_q8_block(2048, 512, 256, 8, mx.bfloat16, seed=41)
+    for rows in (4, 8, 9, 10):
+        x = (mx.random.normal((1, rows, 2048)) * 0.5).astype(mx.bfloat16)
+        mx.eval(x)
+        ref = mx.concatenate([block(x[:, i : i + 1, :]) for i in range(rows)], axis=1)
+        got = block(x)
+        mx.eval(ref, got)
+        assert mx.array_equal(got.view(mx.uint16), ref.view(mx.uint16)).item()
