@@ -16,6 +16,8 @@ import mlx.nn as nn
 from ...patches.mlx_lm_mtp import batch_generator as bg
 from ...patches.qwen35_verify_qmm import set_verify_qmm_armed
 from . import kernels, selection, variants
+
+_ORIG_SDPA = mx.fast.scaled_dot_product_attention
 from .depth import DepthStats, DraftDepthController
 
 # Finished requests whose drafter context stays available for prefix hits.
@@ -165,6 +167,7 @@ class DFlashDrafter:
         # running, so a plain forward can be attributed to rows.
         self.scope_uids: tuple | None = None
         self._predraft: _Predraft | None = None
+        self._compiled_dflash2_body: dict = {}
         # Sliding-window draft layers: block query j attends the context
         # window ending at its own position instead of the block's start.
         self.query_windows = causal_dflash2
@@ -861,88 +864,195 @@ class DFlashDrafter:
                 [ring_valid, mx.ones((batch, block), dtype=mx.bool_)], axis=1
             )[:, None, None, :]
 
-        new_keys, new_values = [], []
-        for layer_index, layer in enumerate(model.layers):
-            attn = layer.self_attn
-            # DFlash2 layers wrap attention and the MLP in dynamic convs;
-            # DFlash v1 layers are plain pre-norm residual blocks.
-            attention_conv = getattr(layer, "attention_conv", None)
-            mlp_conv = getattr(layer, "mlp_conv", None)
-            residual = h
-            x = layer.input_layernorm(h)
-            if wide:
-                x = x.astype(dtype)
-            if attention_conv is not None:
-                x, kernel = kernels.conv_prepare(attention_conv, x)
+        use_compiled = (
+            self.kind == "dflash2"
+            and batch == 1
+            and not wide
+            and lengths[0] > 0
+            and lengths[0] == width
+            and self.value_scale is None
+            and mx.default_device() == mx.gpu
+            and mx.fast.scaled_dot_product_attention is _ORIG_SDPA
+        )
+        if use_compiled:
+            from ...patches import qwen35_verify_qmm
 
-            queries, ctx_keys, ctx_values, prop_keys, prop_values = (
-                variants.project_qkv(attn, x, h_ctx)
+            ckey = (bool(qwen35_verify_qmm._is_armed()),)
+            compiled = self._compiled_dflash2_body.get(ckey)
+            if compiled is None:
+                layers_ref = model.layers
+                rope_ref = model.rope
+                n_layers = len(layers_ref)
+
+                def _body(h_arg, h_ctx_arg, mask_arg, base_arg, q_off_arg, slots_arg, *kv_rings):
+                    h_cur = h_arg
+                    w_len = h_ctx_arg.shape[1]
+                    b_len = h_cur.shape[1]
+                    nk, nv = [], []
+                    for li, layer in enumerate(layers_ref):
+                        attn = layer.self_attn
+                        attention_conv = getattr(layer, "attention_conv", None)
+                        mlp_conv = getattr(layer, "mlp_conv", None)
+                        residual = h_cur
+                        x = layer.input_layernorm(h_cur)
+                        if attention_conv is not None:
+                            x, kernel = kernels.conv_prepare(attention_conv, x)
+                        queries, ctx_keys, ctx_values, prop_keys, prop_values = (
+                            variants.project_qkv(attn, x, h_ctx_arg)
+                        )
+                        ctx_k_norm = getattr(attn, "k_norm_ctx", attn.k_norm)
+                        ctx_keys = ctx_k_norm(
+                            ctx_keys.reshape(1, w_len, attn.n_kv_heads, attn.head_dim)
+                        ).transpose(0, 2, 1, 3)
+                        ctx_values = ctx_values.reshape(
+                            1, w_len, attn.n_kv_heads, attn.head_dim
+                        ).transpose(0, 2, 1, 3)
+                        ctx_keys = rope_ref(ctx_keys, offset=base_arg)
+
+                        rk = mx.stop_gradient(kv_rings[li])
+                        rv = mx.stop_gradient(kv_rings[n_layers + li])
+                        rk[0, :, slots_arg, :] = ctx_keys[0]
+                        rv[0, :, slots_arg, :] = ctx_values[0]
+                        nk.append(rk)
+                        nv.append(rv)
+
+                        queries = attn.q_norm(
+                            queries.reshape(1, b_len, attn.n_heads, -1)
+                        ).transpose(0, 2, 1, 3)
+                        prop_keys = attn.k_norm(
+                            prop_keys.reshape(1, b_len, attn.n_kv_heads, -1)
+                        ).transpose(0, 2, 1, 3)
+                        prop_values = prop_values.reshape(
+                            1, b_len, attn.n_kv_heads, -1
+                        ).transpose(0, 2, 1, 3)
+                        queries = rope_ref(queries, offset=q_off_arg)
+                        prop_keys = rope_ref(prop_keys, offset=q_off_arg)
+                        keys = mx.concatenate([rk, prop_keys], axis=2)
+                        values = mx.concatenate([rv, prop_values], axis=2)
+                        attended = mx.fast.scaled_dot_product_attention(
+                            queries,
+                            keys,
+                            values,
+                            scale=attn.scale,
+                            mask=mask_arg,
+                            sinks=getattr(attn, "attention_sink_bias", None),
+                        )
+                        attended = attended.transpose(0, 2, 1, 3).reshape(1, b_len, -1)
+                        attended = attn.o_proj(variants.gate_output(attn, x, attended))
+                        if attention_conv is not None:
+                            attended = kernels.conv_finish(attention_conv, attended, kernel)
+                        h_cur = residual + attended
+
+                        residual = h_cur
+                        x = layer.post_attention_layernorm(h_cur)
+                        if mlp_conv is not None:
+                            x, kernel = kernels.conv_prepare(mlp_conv, x)
+                        x = variants.gated_mlp(layer.mlp, x)
+                        if mlp_conv is not None:
+                            x = kernels.conv_finish(mlp_conv, x, kernel)
+                        h_cur = residual + x
+                    return (h_cur, *nk, *nv)
+
+                compiled = mx.compile(_body)
+                self._compiled_dflash2_body[ckey] = compiled
+
+            out = compiled(
+                h,
+                h_ctx,
+                mask,
+                base_arr,
+                query_offsets,
+                write_slots[0],
+                *cohort.keys,
+                *cohort.values,
             )
-            # Inkling 2 normalizes context keys with their own weights.
-            ctx_k_norm = getattr(attn, "k_norm_ctx", attn.k_norm)
-            ctx_keys = ctx_k_norm(
-                ctx_keys.reshape(batch, width, attn.n_kv_heads, attn.head_dim)
-            ).transpose(0, 2, 1, 3)
-            ctx_values = ctx_values.reshape(
-                batch, width, attn.n_kv_heads, attn.head_dim
-            ).transpose(0, 2, 1, 3)
-            if self.value_scale is not None:
-                ctx_values = ctx_values * self.value_scale
-            ctx_keys = model.rope(ctx_keys, offset=base_arr)
-
-            ring_keys = mx.stop_gradient(cohort.keys[layer_index])
-            ring_values = mx.stop_gradient(cohort.values[layer_index])
-            for index, (n, slots_b) in enumerate(zip(lengths, write_slots)):
-                if not n:
-                    continue
-                ring_keys[index, :, slots_b, :] = ctx_keys[index, :, :n, :]
-                ring_values[index, :, slots_b, :] = ctx_values[index, :, :n, :]
-            new_keys.append(ring_keys)
-            new_values.append(ring_values)
-
-            queries = attn.q_norm(
-                queries.reshape(batch, block, attn.n_heads, -1)
-            ).transpose(0, 2, 1, 3)
-            prop_keys = attn.k_norm(
-                prop_keys.reshape(batch, block, attn.n_kv_heads, -1)
-            ).transpose(0, 2, 1, 3)
-            prop_values = prop_values.reshape(
-                batch, block, attn.n_kv_heads, -1
-            ).transpose(0, 2, 1, 3)
-            if self.value_scale is not None:
-                prop_values = prop_values * self.value_scale
-            queries = model.rope(queries, offset=query_offsets)
-            prop_keys = model.rope(prop_keys, offset=query_offsets)
-            keys = mx.concatenate([ring_keys, prop_keys], axis=2)
-            values = mx.concatenate([ring_values, prop_values], axis=2)
-            attended = mx.fast.scaled_dot_product_attention(
-                queries,
-                keys,
-                values,
-                scale=attn.scale,
-                mask=mask,
-                sinks=getattr(attn, "attention_sink_bias", None),
-            )
-            attended = attended.transpose(0, 2, 1, 3).reshape(batch, block, -1)
-            attended = attn.o_proj(variants.gate_output(attn, x, attended))
-            if attention_conv is not None:
+            n_layers = len(model.layers)
+            h = out[0]
+            new_keys = list(out[1 : 1 + n_layers])
+            new_values = list(out[1 + n_layers :])
+        else:
+            new_keys, new_values = [], []
+            for layer_index, layer in enumerate(model.layers):
+                attn = layer.self_attn
+                # DFlash2 layers wrap attention and the MLP in dynamic convs;
+                # DFlash v1 layers are plain pre-norm residual blocks.
+                attention_conv = getattr(layer, "attention_conv", None)
+                mlp_conv = getattr(layer, "mlp_conv", None)
+                residual = h
+                x = layer.input_layernorm(h)
                 if wide:
-                    attended = attended.astype(mx.float32)
-                attended = kernels.conv_finish(attention_conv, attended, kernel)
-            h = residual + attended
+                    x = x.astype(dtype)
+                if attention_conv is not None:
+                    x, kernel = kernels.conv_prepare(attention_conv, x)
 
-            residual = h
-            x = layer.post_attention_layernorm(h)
-            if wide:
-                x = x.astype(dtype)
-            if mlp_conv is not None:
-                x, kernel = kernels.conv_prepare(mlp_conv, x)
-            x = variants.gated_mlp(layer.mlp, x)
-            if mlp_conv is not None:
+                queries, ctx_keys, ctx_values, prop_keys, prop_values = (
+                    variants.project_qkv(attn, x, h_ctx)
+                )
+                # Inkling 2 normalizes context keys with their own weights.
+                ctx_k_norm = getattr(attn, "k_norm_ctx", attn.k_norm)
+                ctx_keys = ctx_k_norm(
+                    ctx_keys.reshape(batch, width, attn.n_kv_heads, attn.head_dim)
+                ).transpose(0, 2, 1, 3)
+                ctx_values = ctx_values.reshape(
+                    batch, width, attn.n_kv_heads, attn.head_dim
+                ).transpose(0, 2, 1, 3)
+                if self.value_scale is not None:
+                    ctx_values = ctx_values * self.value_scale
+                ctx_keys = model.rope(ctx_keys, offset=base_arr)
+
+                ring_keys = mx.stop_gradient(cohort.keys[layer_index])
+                ring_values = mx.stop_gradient(cohort.values[layer_index])
+                for index, (n, slots_b) in enumerate(zip(lengths, write_slots)):
+                    if not n:
+                        continue
+                    ring_keys[index, :, slots_b, :] = ctx_keys[index, :, :n, :]
+                    ring_values[index, :, slots_b, :] = ctx_values[index, :, :n, :]
+                new_keys.append(ring_keys)
+                new_values.append(ring_values)
+
+                queries = attn.q_norm(
+                    queries.reshape(batch, block, attn.n_heads, -1)
+                ).transpose(0, 2, 1, 3)
+                prop_keys = attn.k_norm(
+                    prop_keys.reshape(batch, block, attn.n_kv_heads, -1)
+                ).transpose(0, 2, 1, 3)
+                prop_values = prop_values.reshape(
+                    batch, block, attn.n_kv_heads, -1
+                ).transpose(0, 2, 1, 3)
+                if self.value_scale is not None:
+                    prop_values = prop_values * self.value_scale
+                queries = model.rope(queries, offset=query_offsets)
+                prop_keys = model.rope(prop_keys, offset=query_offsets)
+                keys = mx.concatenate([ring_keys, prop_keys], axis=2)
+                values = mx.concatenate([ring_values, prop_values], axis=2)
+                attended = mx.fast.scaled_dot_product_attention(
+                    queries,
+                    keys,
+                    values,
+                    scale=attn.scale,
+                    mask=mask,
+                    sinks=getattr(attn, "attention_sink_bias", None),
+                )
+                attended = attended.transpose(0, 2, 1, 3).reshape(batch, block, -1)
+                attended = attn.o_proj(variants.gate_output(attn, x, attended))
+                if attention_conv is not None:
+                    if wide:
+                        attended = attended.astype(mx.float32)
+                    attended = kernels.conv_finish(attention_conv, attended, kernel)
+                h = residual + attended
+
+                residual = h
+                x = layer.post_attention_layernorm(h)
                 if wide:
-                    x = x.astype(mx.float32)
-                x = kernels.conv_finish(mlp_conv, x, kernel)
-            h = residual + x
+                    x = x.astype(dtype)
+                if mlp_conv is not None:
+                    x, kernel = kernels.conv_prepare(mlp_conv, x)
+                x = variants.gated_mlp(layer.mlp, x)
+                if mlp_conv is not None:
+                    if wide:
+                        x = x.astype(mx.float32)
+                    x = kernels.conv_finish(mlp_conv, x, kernel)
+                h = residual + x
 
         if commit:
             cohort.keys = new_keys

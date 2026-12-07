@@ -734,6 +734,19 @@ def _commit_window(cache, index, record, lengths):
     cache[index] = state
 
 
+_KEEP_ARRAYS: dict[tuple[int, ...], mx.array] = {}
+
+
+def _keep_array(lengths) -> mx.array:
+    key = tuple(lengths)
+    arr = _KEEP_ARRAYS.get(key)
+    if arr is None:
+        arr = mx.array(lengths, dtype=mx.int32)
+        if len(_KEEP_ARRAYS) < 256:
+            _KEEP_ARRAYS[key] = arr
+    return arr
+
+
 def _commit_replay(cache, index, record, lengths):
     _, start, rows, length, layer, final = record
     if all(value == 0 for value in lengths):
@@ -742,7 +755,7 @@ def _commit_replay(cache, index, record, lengths):
     if all(value == length for value in lengths):
         cache[index] = final
         return
-    keep = mx.array(lengths, dtype=mx.int32)
+    keep = _keep_array(lengths)
     state = replay_state(layer, start, rows, keep)
     cache[index] = state
     # Only the fused verify of the next block reads the pending replay.
@@ -807,25 +820,39 @@ def apply_arrays_cache_replay_patch() -> bool:
 
     def commit_speculation(self, lengths, generation=None):
         transaction = self._speculation
-        custom = {}
-        if transaction is not None:
-            custom = {
-                index: record
-                for index, record in transaction["records"].items()
-                if record[0] in ("replay", "window_pair", "deferred")
-            }
+        if transaction is None:
+            return orig_commit(self, lengths, generation)
+        records = transaction["records"]
+        custom = {
+            index: record
+            for index, record in records.items()
+            if record[0] in ("replay", "window_pair", "deferred")
+        }
         if not custom:
             return orig_commit(self, lengths, generation)
         _, resolved = self.validate_speculation(lengths, generation)
-        # The stock commit then sees these slots as untouched.
-        for index in custom:
-            del transaction["records"][index]
-            self.cache[index] = transaction["initial_state"][index]
-        orig_commit(self, lengths, generation)
+        if len(custom) == len(records):
+            # Fast path: every recorded slot is handled below; skip deleting records
+            # and re-validating inside orig_commit.
+            init_meta = transaction["initial_metadata"]
+            if (
+                self._left_padding is not None
+                or self._lengths is not None
+                or init_meta != (None, 0, None, 0)
+            ):
+                self._restore_speculative_metadata(resolved, init_meta)
+            self._speculation = None
+        else:
+            # The stock commit then sees these slots as untouched.
+            for index in custom:
+                del records[index]
+                self.cache[index] = transaction["initial_state"][index]
+            orig_commit(self, lengths, generation)
         for index, record in custom.items():
-            if record[0] == "replay":
+            kind = record[0]
+            if kind == "replay":
                 _commit_replay(self, index, record, resolved)
-            elif record[0] == "deferred":
+            elif kind == "deferred":
                 _commit_deferred(self, index, record, resolved)
             else:
                 _commit_window(self, index, record, resolved)

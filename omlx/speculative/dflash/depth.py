@@ -13,8 +13,8 @@ from ...patches.mlx_lm_mtp import batch_generator as bg
 class AcceptanceRates:
     """Acceptance rate per position, apart after a block accepted in full."""
 
-    LABELS = 512
-    PRIOR_LABELS = 8.0
+    LABELS = 128
+    PRIOR_LABELS = 4.0
 
     def __init__(self, positions: int, after_reject: tuple, after_full: tuple):
         self.positions = int(positions)
@@ -121,15 +121,16 @@ class DraftDepthController:
     TAU_MS = bg._DepthController.TAU_MS
     SPIKE_RATIO = bg._DepthController.SPIKE_RATIO
     SPIKE_DAMP = bg._DepthController.SPIKE_DAMP
-    ROW_COST = 0.15
-    SETTLE_CYCLES = 16
-    MIN_SAMPLES = 3
-    PROBE_GAP = 8
-    STALE_MS = 4000.0
+    ROW_COST = 0.07
+    SETTLE_CYCLES = 10
+    MIN_SAMPLES = 2
+    PROBE_GAP = 10
+    STALE_MS = 6000.0
+    INVERT_STALE_MS = 1500.0
     PROBE_WEIGHT = 0.5
     ROLLBACK_RATE = 0.02
-    REQUEST_PRIOR = 8.0
-    REQUEST_MEMORY = 0.97
+    REQUEST_PRIOR = 2.5
+    REQUEST_MEMORY = 0.96
     EXIT_MARGIN = bg._DepthController.EXIT_MARGIN
     EXIT_STREAK = bg._DepthController.EXIT_STREAK
     EXIT_CONFIRM = bg._DepthController.EXIT_CONFIRM
@@ -161,6 +162,7 @@ class DraftDepthController:
         self.table = stats.table(self.context)
         self.after_full = False
         self._own: dict[tuple, list] = {}
+        self._inverted_probed: set[int] = set()
         self.cur = self._best()
 
     @property
@@ -194,7 +196,12 @@ class DraftDepthController:
     def _chance(self, position: int) -> float:
         shared = self.rates.rate(position, self.after_full)
         accepted, seen = self._own.get((self.after_full, position), (0.0, 0.0))
-        return (accepted + self.REQUEST_PRIOR * shared) / (seen + self.REQUEST_PRIOR)
+        prior = shared
+        if seen < 4.0 and position > 0:
+            prev_acc, prev_seen = self._own.get((self.after_full, position - 1), (0.0, 0.0))
+            if prev_seen >= 3.0:
+                prior = 0.6 * (prev_acc / prev_seen) + 0.4 * shared
+        return (accepted + self.REQUEST_PRIOR * prior) / (seen + self.REQUEST_PRIOR)
 
     def observe(self, used: int, accepted: int, cycle_ms: float, time_sample: bool = True) -> None:
         self.cycles += 1
@@ -241,11 +248,21 @@ class DraftDepthController:
             for d in candidates
             if table.samples.get(d, 0) < self.MIN_SAMPLES
             or self.stats.clock_ms - table.measured_at.get(d, -math.inf) > self.STALE_MS
-            or (d < self.cur and costs.get(d, 0.0) > costs.get(self.cur, math.inf))
+            or (
+                d < self.cur
+                and costs.get(d, 0.0) > costs.get(self.cur, math.inf)
+                and (
+                    d not in self._inverted_probed
+                    or self.stats.clock_ms - table.measured_at.get(d, -math.inf)
+                    > self.INVERT_STALE_MS
+                )
+            )
         ]
         if not stale:
             return []
         d = stale[0]
+        if d < self.cur and costs.get(d, 0.0) > costs.get(self.cur, math.inf):
+            self._inverted_probed.add(d)
         return [d] * (3 if d > self._last_used + 1 else 2)
 
     def _plausible(self) -> list:

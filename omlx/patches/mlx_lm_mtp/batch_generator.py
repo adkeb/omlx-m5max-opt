@@ -4892,7 +4892,11 @@ def _run_verify_cycle_chain(
         # A follower has no draft distribution; this sync only completes its
         # forward before rank zero's result replaces the outcome.
         if greedy_result is None:
-            targets = _greedy_targets(combined_lp)  # (k+1,)
+            # Skip full (M, V) logsumexp+sub on non-row-exact verify windows (M>=6)
+            # where 1-row bf16 tie-breaking is already non-applicable; combined_lp
+            # stays lazy for emit_last_lp so logprobs=True callers still work.
+            use_raw_logits = (k + 1) >= 6 or not _row_exact_verify(gen_batch.model)
+            targets = _greedy_targets(rows if use_raw_logits else combined_lp)  # (k+1,)
             matches = (targets[:k] == state.drafts.astype(mx.int32)).astype(mx.int32)
             m_arr = mx.cumprod(matches).sum().reshape(1)
             host_arr = mx.concatenate([m_arr, targets, state.drafts.astype(mx.int32)])

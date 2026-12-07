@@ -1448,8 +1448,9 @@ class QSAQuantizedKVCache(_QSAIndexerCache, QuantizedKVCache):
 # Scheduling only: outputs are bit-identical.
 _EAGER_DISPATCH = True
 _EAGER_DISPATCH_MAX_ROWS = 64
-_EAGER_DISPATCH_EVERY = 3
-_EAGER_DISPATCH_WARMUP = 6
+_EAGER_DISPATCH_VERIFY_MAX_ROWS = 512
+_EAGER_DISPATCH_EVERY = 6
+_EAGER_DISPATCH_WARMUP = 2
 # The batched indexer keeps each row's completed-block bank across steps and
 # pools only new blocks. Tests clear this to compare with fresh per-row caches.
 _BATCH_ROW_BANKS_ENABLED = True
@@ -1527,6 +1528,22 @@ class Qwen4ExpRMSNorm(nn.Module):
         return y.reshape(x.shape).astype(dtype)
 
 
+def _rms_norm_gated_sigmoid_impl(x: mx.array, gate: mx.array, weight: mx.array, eps: float) -> mx.array:
+    dtype = x.dtype
+    y = mx.fast.rms_norm(x, weight, eps).astype(mx.float32)
+    return (y * mx.sigmoid(gate.astype(mx.float32))).astype(dtype)
+
+
+def _rms_norm_gated_silu_impl(x: mx.array, gate: mx.array, weight: mx.array, eps: float) -> mx.array:
+    dtype = x.dtype
+    y = mx.fast.rms_norm(x, weight, eps).astype(mx.float32)
+    return (y * nn.silu(gate.astype(mx.float32))).astype(dtype)
+
+
+_RMS_NORM_GATED_SIGMOID = mx.compile(_rms_norm_gated_sigmoid_impl, shapeless=True)
+_RMS_NORM_GATED_SILU = mx.compile(_rms_norm_gated_silu_impl, shapeless=True)
+
+
 class Qwen4ExpRMSNormGated(nn.Module):
     def __init__(self, dim: int, eps: float, activation: str):
         super().__init__()
@@ -1535,14 +1552,9 @@ class Qwen4ExpRMSNormGated(nn.Module):
         self.weight = mx.ones(dim)
 
     def __call__(self, x: mx.array, gate: mx.array) -> mx.array:
-        dtype = x.dtype
-        y = mx.fast.rms_norm(x, self.weight, self.eps).astype(mx.float32)
-        gate = gate.astype(mx.float32)
         if self.activation == "sigmoid":
-            gate = mx.sigmoid(gate)
-        else:
-            gate = nn.silu(gate)
-        return (y * gate).astype(dtype)
+            return _RMS_NORM_GATED_SIGMOID(x, gate, self.weight, self.eps)
+        return _RMS_NORM_GATED_SILU(x, gate, self.weight, self.eps)
 
 
 class _Qwen4Verifier(Qwen3_5BatchInvariantForward):
@@ -1702,9 +1714,7 @@ class Qwen4ExpQSAIndexer(nn.Module):
             return mx.concatenate(row_masks, axis=0)
 
         qk = qk.reshape(batch, seq_len, self.n_heads + self.kv_heads, self.head_dim)
-        query = qk[:, :, : self.n_heads]
         raw_keys = qk[:, :, self.n_heads :].squeeze(2)
-        query = self.q_layernorm(query).transpose(0, 2, 1, 3)
 
         if cache is not None:
             raw_keys, full_position_ids = cache.update_indexer(raw_keys, position_ids)
@@ -1721,6 +1731,7 @@ class Qwen4ExpQSAIndexer(nn.Module):
         if max_complete_blocks <= self.block_topk:
             return None
 
+        query = self.q_layernorm(qk[:, :, : self.n_heads]).transpose(0, 2, 1, 3)
         query = self._apply_rope(query, position_ids)
         if cache is not None and hasattr(cache, "pooled_indexer_keys"):
             pooled_keys = cache.pooled_indexer_keys(
@@ -4480,6 +4491,101 @@ def _shard_gather_kernel(window: int):
     return kernel
 
 
+_DEQUANT8_SHARD_GATHER_KERNELS: dict[int, Any] = {}
+
+
+def _shard_gather_dequant_8bit_kernel(window: int):
+    """Gather one 8-bit affine row from ``window`` shards and dequantize + apply
+    ``weight_scale`` in registers (1 simdgroup per row, bit-exact to gather+dequant+mul)."""
+
+    kernel = _DEQUANT8_SHARD_GATHER_KERNELS.get(window)
+    if kernel is None:
+        select = "\n".join(
+            f"        {'if' if k == 0 else 'else if'} "
+            f"({f'row < offsets[{k + 1}]' if k < window - 1 else 'true'}) "
+            f"{{ w = w{k}; sc = s{k}; bi = b{k}; local = row - offsets[{k}]; }}"
+            for k in range(window)
+        )
+        source = f"""
+        const uint j = thread_position_in_grid.x;
+        const uint n = thread_position_in_grid.y;
+        const int64_t row = idx[n];
+        const device uint32_t* w;
+        const device T* sc;
+        const device T* bi;
+        int64_t local;
+{select}
+        const uint32_t word = w[(size_t)local * WORDS + j];
+        const uint g = (j * 4) / GS;
+        const float scale = static_cast<float>(sc[(size_t)local * GROUPS + g]);
+        const float bias = static_cast<float>(bi[(size_t)local * GROUPS + g]);
+        const float wscale = static_cast<float>(weight_scale[0]);
+        device T* dst = out + ((size_t)n * WORDS + j) * 4;
+        dst[0] = static_cast<T>(static_cast<float>(static_cast<T>(static_cast<float>(word & 0xFFu) * scale + bias)) * wscale);
+        dst[1] = static_cast<T>(static_cast<float>(static_cast<T>(static_cast<float>((word >> 8) & 0xFFu) * scale + bias)) * wscale);
+        dst[2] = static_cast<T>(static_cast<float>(static_cast<T>(static_cast<float>((word >> 16) & 0xFFu) * scale + bias)) * wscale);
+        dst[3] = static_cast<T>(static_cast<float>(static_cast<T>(static_cast<float>((word >> 24) & 0xFFu) * scale + bias)) * wscale);
+"""
+        names = [f"{kind}{k}" for kind in ("w", "s", "b") for k in range(window)]
+        kernel = mx.fast.metal_kernel(
+            name=f"omlx_qwen4_ple_gather_deq8_{window}",
+            input_names=["idx", "offsets", "weight_scale", *names],
+            output_names=["out"],
+            source=source,
+        )
+        _DEQUANT8_SHARD_GATHER_KERNELS[window] = kernel
+    return kernel
+
+
+_NGRAM_HASH_SOURCE = r"""
+    const uint r = thread_position_in_grid.x;
+    const uint h = thread_position_in_grid.y;
+    const uint rows = threads_per_grid.x;
+    if (r >= rows || h >= H_TOT) return;
+    const uint b = r / L;
+    const uint t = r % L;
+    const int pos = CTX + int(t);
+    const int stride = CTX + L;
+    auto hist = token_history + (size_t)b * stride;
+
+    const int ngram = int(h / H_PER) + 2;
+    int64_t mixed = hist[pos] * multipliers[0];
+    bool hit_eos = false;
+    for (int s = 1; s < ngram; ++s) {
+        int src = pos - s;
+        int64_t tok;
+        if (hit_eos || src < 0) {
+            tok = int64_t(EOS_ID);
+            hit_eos = true;
+        } else {
+            tok = hist[src];
+            if (tok == int64_t(EOS_ID)) {
+                hit_eos = true;
+            }
+        }
+        mixed ^= tok * multipliers[s];
+    }
+    int64_t sz = sizes[h];
+    int64_t rem = mixed % sz;
+    if (rem < 0) rem += sz;
+    out[(size_t)h * rows + r] = rem + offsets[h];
+"""
+
+_NGRAM_HASH_KERNEL: Any = None
+
+
+def _ngram_hash_kernel():
+    global _NGRAM_HASH_KERNEL
+    if _NGRAM_HASH_KERNEL is None:
+        _NGRAM_HASH_KERNEL = mx.fast.metal_kernel(
+            name="omlx_qwen4_ple_ngram_hash",
+            input_names=["token_history", "multipliers", "sizes", "offsets"],
+            output_names=["out"],
+            source=_NGRAM_HASH_SOURCE,
+        )
+    return _NGRAM_HASH_KERNEL
+
+
 _DENSE_SHARD_GATHER_KERNELS: dict[int, Any] = {}
 
 
@@ -4715,6 +4821,92 @@ class ShardedEmbedding(nn.Module):
             mode=first.mode,
         )
         return values.reshape(*indices.shape, self.dims)
+
+    def _windowed_lookup_transposed_8bit(
+        self,
+        columns: mx.array,
+        out_prefix_shape: tuple[int, ...],
+        column_ranges: tuple,
+    ) -> mx.array | None:
+        """Fused gather + 8-bit affine dequant + weight_scale from ``[H, rows]``
+        transposed indices, returning ``(*out_prefix_shape, H * dims)`` or None."""
+
+        if getattr(self, "fused", None) is not None or mx.default_device() != mx.gpu:
+            return None
+        layout = getattr(self, "_window_layout", None)
+        if layout is None:
+            layout = self._uniform_affine_layout()
+            if not layout:
+                layout = self._uniform_dense_layout()
+            self._window_layout = layout
+            self._window_offsets = {}
+            self._bound_shards = {}
+        if (
+            not layout
+            or layout[0] == "dense"
+            or not columns.size
+            or columns.shape[0] != len(column_ranges)
+        ):
+            return None
+        first = self.shards[0]
+        words, groups = layout
+        if (
+            first.bits != 8
+            or first.mode != "affine"
+            or self.dims != words * 4
+            or words > 256
+            or first.group_size <= 0
+            or self.dims % first.group_size != 0
+            or self.weight_scale.size != 1
+        ):
+            return None
+
+        plan_key = (id(first.weight), id(self.weight_scale), len(self.shards), column_ranges)
+        cached = getattr(self, "_dequant8_plan", None)
+        if cached is None or cached[0] != plan_key:
+            col_plans = []
+            tmpl = [
+                ("T", first.scales.dtype),
+                ("WORDS", words),
+                ("GROUPS", groups),
+                ("GS", first.group_size),
+            ]
+            for low, high in column_ranges:
+                start = bisect_right(self.shard_offsets, low) - 1
+                stop = bisect_right(self.shard_offsets, high - 1)
+                if stop - start > _SHARD_WINDOW_MAX:
+                    return None
+                views, offsets = self._window_operands(
+                    start, stop, ("weight", "scales", "biases")
+                )
+                fixed = [
+                    offsets,
+                    self.weight_scale,
+                    *(view[0] for view in views),
+                    *(view[1] for view in views),
+                    *(view[2] for view in views),
+                ]
+                col_plans.append((_shard_gather_dequant_8bit_kernel(stop - start), fixed, tmpl))
+            cached = (plan_key, col_plans)
+            object.__setattr__(self, "_dequant8_plan", cached)
+        col_plans = cached[1]
+        rows = columns.shape[1]
+        out_dtype = first.scales.dtype
+        out_shape = [(rows, self.dims)]
+        grid = (words, rows, 1)
+        tg = (words, 1, 1)
+        parts = [
+            kfn(
+                inputs=[columns[col], *fixed],
+                template=tmpl,
+                grid=grid,
+                threadgroup=tg,
+                output_shapes=out_shape,
+                output_dtypes=[out_dtype],
+            )[0]
+            for col, (kfn, fixed, tmpl) in enumerate(col_plans)
+        ]
+        return mx.concatenate(parts, axis=-1).reshape(*out_prefix_shape, -1)
 
     def _window_operands(self, start: int, stop: int, names: tuple[str, ...]):
         bound = self._bound_shards
@@ -5150,7 +5342,41 @@ class Qwen4ExpNGramEmbedding(nn.Module):
         if cache is not None:
             cache.update_window(3, token_history, self.context_len)
 
-        ngram_ids = self._ngram_indices(token_history, input_ids.shape[1])
+        seq_len = input_ids.shape[1]
+        if (
+            type(self.ngram_embedding) is ShardedEmbedding
+            and getattr(self.ngram_embedding, "fused", None) is None
+            and mx.default_device() == mx.gpu
+            and input_ids.size
+            and isinstance(self.eos_token_id, int)
+        ):
+            rows = input_ids.size
+            cols_idx = _ngram_hash_kernel()(
+                inputs=[
+                    token_history,
+                    self.layer_multipliers,
+                    self.ngram_heads_vocab_sizes,
+                    self.ngram_heads_offsets,
+                ],
+                template=[
+                    ("L", seq_len),
+                    ("CTX", self.context_len),
+                    ("H_TOT", self.ngram_heads),
+                    ("H_PER", self.heads_per_ngram),
+                    ("EOS_ID", self.eos_token_id),
+                ],
+                grid=(rows, self.ngram_heads, 1),
+                threadgroup=(min(rows, 16), self.ngram_heads, 1),
+                output_shapes=[(self.ngram_heads, rows)],
+                output_dtypes=[mx.int64],
+            )[0]
+            fused_out = self.ngram_embedding._windowed_lookup_transposed_8bit(
+                cols_idx, input_ids.shape, self._head_row_ranges
+            )
+            if fused_out is not None:
+                return fused_out
+
+        ngram_ids = self._ngram_indices(token_history, seq_len)
         if type(self.ngram_embedding) is ShardedEmbedding:
             embeddings = self.ngram_embedding(ngram_ids, self._head_row_ranges)
         else:
@@ -5506,17 +5732,18 @@ class Qwen4ExpModel(nn.Module):
         # before it.
         defer_write = hc_fused.write_enabled()
         # Every layer keeps the residual's leading (batch, rows) dims.
-        eager = (
-            _EAGER_DISPATCH
-            and hidden_states.shape[0] * hidden_states.shape[1]
-            <= _EAGER_DISPATCH_MAX_ROWS
+        rows = hidden_states.shape[0] * hidden_states.shape[1]
+        eager_limit = (
+            _EAGER_DISPATCH_VERIFY_MAX_ROWS if target_verify else _EAGER_DISPATCH_MAX_ROWS
         )
+        eager = _EAGER_DISPATCH and rows <= eager_limit
         if inputs is not None:
             for index in self._ple_layer_ids:
                 self.layers[index]["ple"].ple_embedding.schedule_host_inputs(
                     inputs, cache[index]
                 )
         write = None
+        pending_indexer_flush = []
         for index, (layer, layer_cache) in enumerate(zip(self.layers, cache)):
             layer_mask = ssm_mask if layer.is_linear else fa_mask
             hidden_states = layer(
@@ -5533,10 +5760,24 @@ class Qwen4ExpModel(nn.Module):
             )
             if defer_write:
                 hidden_states, write = hidden_states[0], hidden_states[1:]
+            if (
+                eager
+                and not layer.is_linear
+                and type(layer_cache) is QSAKVCache
+                and layer_cache._index_keys is not None
+                and layer_cache._index_offset <= 2048
+                and (layer_cache._index_offset & 63) < rows
+            ):
+                pending_indexer_flush.append(layer_cache._index_keys)
+                pending_indexer_flush.append(layer_cache._index_position_ids)
             if eager and (
                 index < _EAGER_DISPATCH_WARMUP or index % _EAGER_DISPATCH_EVERY == 0
             ):
-                mx.async_eval(hidden_states, *(write or ()))
+                if pending_indexer_flush:
+                    mx.async_eval(hidden_states, *(write or ()), *pending_indexer_flush)
+                    pending_indexer_flush.clear()
+                else:
+                    mx.async_eval(hidden_states, *(write or ()))
             if hidden_sink is not None and not draft_capture and index in capture:
                 if write is None:
                     mixed = self.hyper_connection_mixer(
@@ -5929,8 +6170,31 @@ class LanguageModel(Qwen3_5LanguageModel):
 
     @staticmethod
     def _restore_ple_state(cache, snapshot, accepted_values):
-        batch = snapshot.input_ids.shape[0]
+        batch, window = snapshot.input_ids.shape
         values = accepted_values * batch if len(accepted_values) == 1 else accepted_values
+        if all(value == window - 1 for value in values):
+            # Full accept: forward already left cache[2] and cache[3] at the end of window.
+            return
+        if batch == 1:
+            retained = values[0] + 1
+            history_len = snapshot.history.shape[1]
+            if retained >= history_len:
+                cache[3] = snapshot.input_ids[:, retained - history_len : retained]
+            else:
+                cache[3] = mx.concatenate(
+                    [snapshot.history[:, retained:], snapshot.input_ids[:, :retained]],
+                    axis=1,
+                )
+            state_len = snapshot.conv_state.shape[1]
+            if state_len:
+                if retained >= state_len:
+                    cache[2] = snapshot.conv_inputs[:, retained - state_len : retained]
+                else:
+                    cache[2] = mx.concatenate(
+                        [snapshot.conv_state[:, retained:], snapshot.conv_inputs[:, :retained]],
+                        axis=1,
+                    )
+            return
         accepted_array = mx.array(values, dtype=mx.int32)
         retained = accepted_array + 1
 
@@ -5963,9 +6227,15 @@ class LanguageModel(Qwen3_5LanguageModel):
         """Restore PLE state to the accepted prefix after inherited rollback."""
         accepted_values = self._normalize_accepted_counts(accepted)
 
+        ple_ids = getattr(getattr(self, "model", None), "_ple_layer_ids", None)
+        if ple_ids is not None and len(caches) >= len(getattr(self.model, "layers", ())):
+            ple_caches = [caches[i] for i in ple_ids]
+        else:
+            ple_caches = caches
+
         pending = []
         try:
-            for cache in caches:
+            for cache in ple_caches:
                 snapshot = getattr(cache, "_qwen4_exp_ple_speculative_state", None)
                 if snapshot is None:
                     continue
@@ -5978,4 +6248,4 @@ class LanguageModel(Qwen3_5LanguageModel):
                 self._restore_ple_state(cache, snapshot, accepted_values)
             return result
         finally:
-            self._discard_ple_snapshots(caches)
+            self._discard_ple_snapshots(ple_caches)
