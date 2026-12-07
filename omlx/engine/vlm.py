@@ -34,6 +34,7 @@ import itertools
 import json
 import logging
 import threading
+from collections import OrderedDict
 from collections.abc import AsyncIterator
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
@@ -5014,6 +5015,112 @@ class VLMBatchedEngine(BaseEngine):
         else:
             prompt = "\n".join(f"{m['role']}: {m['content']}" for m in messages)
             return prompt + "\nassistant:"
+
+    _FIRST_SIGHT_SYSTEM_PREFIX_MIN_CHARS = 512
+
+    @staticmethod
+    def _system_prefix_text_chars(
+        head: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+    ) -> int:
+        total = 0
+        for msg in head:
+            content = msg.get("content")
+            if isinstance(content, str):
+                total += len(content)
+            elif isinstance(content, list):
+                for part in content:
+                    if isinstance(part, dict):
+                        text = part.get("text")
+                        if isinstance(text, str):
+                            total += len(text)
+        if tools:
+            try:
+                total += len(json.dumps(tools, sort_keys=False))
+            except (TypeError, ValueError):
+                total += len(repr(tools))
+        return total
+
+    def _system_prefix_ids(
+        self,
+        messages: list[dict[str, Any]],
+        tools: list[dict[str, Any]] | None,
+        chat_template_kwargs: dict[str, Any] | None,
+    ) -> list[int] | None:
+        """Return token ids of the leading system/tools block before any user.
+
+        Extends ``BaseEngine._system_prefix_ids`` to capture substantial
+        system/tool prefixes (>= 512 chars) on the *first* request rather than
+        skipping Turn 1 (which otherwise causes a 0% shared-system cache miss
+        on Turn 2 for prompts under the block grid or off-grid system blocks),
+        while keeping first-sight skip for tiny one-off system prompts and
+        handling ``TokenizedPrompt`` renders without re-encoding.
+        """
+        render = getattr(self, "_apply_chat_template", None)
+        if not callable(render):
+            return None
+        head = []
+        for message in messages:
+            if message.get("role") not in ("system", "developer"):
+                break
+            head.append(dict(message))
+        if not head and not tools:
+            return None
+        key = hashlib.blake2b(
+            repr(
+                (head, tools, sorted((chat_template_kwargs or {}).items(), key=repr))
+            ).encode(),
+            digest_size=16,
+        ).digest()
+        cache = self.__dict__.setdefault("_system_prefix_cache", OrderedDict())
+        if key not in cache:
+            if (
+                self._system_prefix_text_chars(head, tools)
+                < self._FIRST_SIGHT_SYSTEM_PREFIX_MIN_CHARS
+            ):
+                cache[key] = False  # Tiny prompt: wait for a repeat.
+                if len(cache) > 32:
+                    cache.popitem(last=False)
+                return None
+            cache[key] = False
+            if len(cache) > 32:
+                cache.popitem(last=False)
+        else:
+            cache.move_to_end(key)
+            if cache[key] is not False:
+                return cache[key]
+        ids: list[int] | None = None
+        try:
+            a, b = (
+                render(
+                    [dict(m) for m in head] + [{"role": "user", "content": probe}],
+                    tools,
+                    chat_template_kwargs=chat_template_kwargs,
+                    is_partial=False,
+                    add_generation_prompt=False,
+                )
+                for probe in ("A", "B")
+            )
+            if hasattr(a, "token_ids") and hasattr(b, "token_ids"):
+                a_ids = a.token_ids
+                b_ids = b.token_ids
+                n = next(
+                    (i for i, (x, y) in enumerate(zip(a_ids, b_ids)) if x != y),
+                    min(len(a_ids), len(b_ids)),
+                )
+                if n:
+                    ids = list(a_ids[:n])
+            elif isinstance(a, str) and isinstance(b, str):
+                n = next(
+                    (i for i, (x, y) in enumerate(zip(a, b)) if x != y),
+                    min(len(a), len(b)),
+                )
+                if n:
+                    ids = list(self.tokenizer.encode(a[:n]))
+        except Exception as e:
+            logger.debug(f"System prefix calc failed: {e}")
+        cache[key] = ids
+        return ids
 
     @staticmethod
     def _pop_specprefill_kwargs(kwargs: dict[str, Any]) -> dict[str, Any]:

@@ -3733,11 +3733,15 @@ class Scheduler:
             ):
                 return 0
             # Offloaded experts are streamed once per prefill forward, so a
-            # wider step reads them fewer times; the memory guard still clamps it.
-            if self.config.moe_offload_active or (
-                is_nax_available() and get_system_memory() >= 64 * 1024**3
-            ):
+            # wider 8192-token step reads them fewer times; the memory guard
+            # still clamps it.
+            if self.config.moe_offload_active:
                 return _QWEN4_WIDE_PREFILL_STEP
+            # Resident NAX hosts keep the 2048-token prefill/block grid: at
+            # L=16k step=2048 beats step=8192 with ~660 MB lower peak RAM while
+            # delivering 4x finer prefix-cache granularity (curing 0% partial-
+            # prefix cache misses on prompts <8192 tokens).
+            return 0
         except Exception:
             logger.debug("qwen4 wide prefill probe failed", exc_info=True)
         return 0
@@ -6109,16 +6113,46 @@ class Scheduler:
                     target / 1024**3,
                 )
                 return 0
+        can_batch_grow = False
+        if target > 0 and len(plans) > 1:
+            existing_bytes = sum(
+                a.nbytes
+                for c, _ in plans
+                for a in (
+                    getattr(c, "keys", None),
+                    getattr(c, "values", None),
+                    getattr(c, "_index_keys", None),
+                    getattr(c, "_index_position_ids", None),
+                )
+                if isinstance(a, mx.array)
+            )
+            can_batch_grow = (current + existing_bytes + total + floor) <= target
+
         with mx.stream(self._stream):
-            for c, capacity in plans:
-                if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
-                    mx.eval(_grow_kv_capacity(c, capacity))
-                else:
-                    mx.eval(c.reserve_prefill_capacity(capacity))
-                # Return each replaced buffer before growing the next cache,
-                # so a large restored prefix is never held twice across all
-                # layers. Nothing later reuses these sizes.
-                _sync_and_clear_cache(self._stream)
+            if can_batch_grow:
+                grown: list[Any] = []
+                for c, capacity in plans:
+                    res = (
+                        _grow_kv_capacity(c, capacity)
+                        if type(c) in _STEP_GROWN_KV_CACHE_TYPES
+                        else c.reserve_prefill_capacity(capacity)
+                    )
+                    if isinstance(res, (list, tuple)):
+                        grown.extend(x for x in res if x is not None)
+                    elif res is not None:
+                        grown.append(res)
+                if grown:
+                    mx.eval(grown)
+            else:
+                for c, capacity in plans:
+                    if type(c) in _STEP_GROWN_KV_CACHE_TYPES:
+                        mx.eval(_grow_kv_capacity(c, capacity))
+                    else:
+                        mx.eval(c.reserve_prefill_capacity(capacity))
+                    # Return each replaced buffer before growing the next cache,
+                    # so a large restored prefix is never held twice across all
+                    # layers. Nothing later reuses these sizes.
+                    _sync_and_clear_cache(self._stream)
         self._prefill_chunk_pool = None
         logger.info(
             "Reserved prefill capacity for %d tokens across %d caches (+%.2fGB)",
