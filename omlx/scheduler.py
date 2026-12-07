@@ -11756,12 +11756,22 @@ class Scheduler:
                 # Note: reconstruct_cache may modify block_table in-place if
                 # partial reconstruction occurs (some blocks invalid)
                 original_tokens = block_table.num_tokens
+                presize_tokens = self._presized_restore_tokens(
+                    request, original_tokens
+                )
                 reconstruct_started = time.perf_counter()
                 with self._phase_timer("prefix_cache_reconstruct"):
-                    reconstructed = self.block_aware_cache.reconstruct_cache(
-                        block_table,
-                        promote_to_hot_cache=not bypass_hot_cache,
-                    )
+                    if presize_tokens > 0:
+                        reconstructed = self.block_aware_cache.reconstruct_cache(
+                            block_table,
+                            promote_to_hot_cache=not bypass_hot_cache,
+                            reserve_tokens=presize_tokens,
+                        )
+                    else:
+                        reconstructed = self.block_aware_cache.reconstruct_cache(
+                            block_table,
+                            promote_to_hot_cache=not bypass_hot_cache,
+                        )
                     if reconstructed is None and self._gdn_split_active():
                         retry = self._restore_shared_system_prefix(
                             request, original_tokens, bypass_hot_cache
@@ -11932,6 +11942,35 @@ class Scheduler:
             )
         self._prefix_cache_prepared.add(request.request_id)
 
+    def _presized_restore_tokens(
+        self, request: Request, cached_tokens: int
+    ) -> int:
+        """Target KV/QSA reservation tokens for direct-scatter restore, or 0."""
+        if (
+            getattr(self.block_aware_cache, "_supports_presized_reconstruct", False)
+            is not True
+        ):
+            return 0
+        prompt_len = len(request.prompt_token_ids)
+        if prompt_len <= cached_tokens or cached_tokens <= 0:
+            return 0
+        reserve_tokens = prompt_len + _kv_decode_headroom(
+            prompt_len, _MLXKVCache.step
+        )
+        target = (
+            Scheduler._prefill_peak_target(self)
+            if getattr(self, "_prefill_memory_guard", False)
+            else 0
+        )
+        if target > 0:
+            try:
+                current = self._current_usage_bytes()
+                if current + 1024**3 > target:
+                    return 0
+            except Exception:
+                return 0
+        return reserve_tokens
+
     def _restore_shared_system_prefix(
         self,
         request: Request,
@@ -11952,10 +11991,20 @@ class Scheduler:
         )
         if block_table is None:
             return None
-        reconstructed = self.block_aware_cache.reconstruct_cache(
-            block_table,
-            promote_to_hot_cache=not bypass_hot_cache,
+        presize_tokens = self._presized_restore_tokens(
+            request, block_table.num_tokens
         )
+        if presize_tokens > 0:
+            reconstructed = self.block_aware_cache.reconstruct_cache(
+                block_table,
+                promote_to_hot_cache=not bypass_hot_cache,
+                reserve_tokens=presize_tokens,
+            )
+        else:
+            reconstructed = self.block_aware_cache.reconstruct_cache(
+                block_table,
+                promote_to_hot_cache=not bypass_hot_cache,
+            )
         if reconstructed is None:
             return None
         logger.info(

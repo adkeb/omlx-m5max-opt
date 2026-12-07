@@ -1296,6 +1296,66 @@ def _restore_tensor_from_bytes(
     return arr if shape else arr.reshape(shape)
 
 
+def _read_safetensors_raw(
+    file_path: Path,
+) -> tuple[dict[str, tuple[Any, str, list[int]]], dict[str, str]] | None:
+    """Read a safetensors file into zero-copy ``tensors_raw`` slices without MLX.
+
+    Pure-Python/OS I/O only — safe to call from worker threads in parallel.
+    Returns ``(tensors_raw, file_metadata)`` where each value in ``tensors_raw``
+    is ``(memoryview_slice, dtype_str, shape_list)``, or ``None`` on error.
+    """
+    try:
+        with open(file_path, "rb") as f:
+            buf = f.read()
+    except OSError:
+        return None
+    if len(buf) < 8:
+        return None
+    header_len = struct.unpack_from("<Q", buf, 0)[0]
+    if header_len == 0 or header_len > 16 * 1024 * 1024 or 8 + header_len > len(buf):
+        return None
+    try:
+        header = json.loads(buf[8 : 8 + header_len].decode("utf-8"))
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(header, dict):
+        return None
+    raw_meta = header.pop("__metadata__", None)
+    file_metadata = (
+        {str(k): str(v) for k, v in raw_meta.items()}
+        if isinstance(raw_meta, dict)
+        else {}
+    )
+    data_start = 8 + header_len
+    buf_len = len(buf)
+    mv = memoryview(buf)
+    tensors_raw: dict[str, tuple[Any, str, list[int]]] = {}
+    for name, info in header.items():
+        if not isinstance(info, dict):
+            return None
+        offsets = info.get("data_offsets")
+        dtype_str = info.get("dtype")
+        shape = info.get("shape")
+        if (
+            not isinstance(offsets, list)
+            or len(offsets) != 2
+            or not isinstance(dtype_str, str)
+            or dtype_str not in _ST_DTYPE_TO_NP
+            or not isinstance(shape, list)
+        ):
+            return None
+        start, end = int(offsets[0]), int(offsets[1])
+        if start < 0 or end < start or data_start + end > buf_len:
+            return None
+        tensors_raw[name] = (
+            mv[data_start + start : data_start + end],
+            dtype_str,
+            [int(d) for d in shape],
+        )
+    return tensors_raw, file_metadata
+
+
 def _fsync_parent_dir(path: str | Path) -> None:
     """Fsync the containing directory after a rename/replace into it.
 
@@ -2301,6 +2361,19 @@ class PagedSSDCacheManager(CacheManager):
         self._hot_cache: OrderedDict[bytes, dict] = OrderedDict()
         self._hot_cache_total_bytes: int = 0
         self._hot_cache_lock = threading.Lock()
+        # Bounded Hot-RAM LRU for validated split-GDN recurrent sidecars
+        # (keyed by (source_block_hash, effective_signature_digest)). Kept
+        # outside _hot_cache_total_bytes because entries hold concrete MLX
+        # arrays already accounted for in Metal active memory.
+        self._gdn_hot_cache: OrderedDict[
+            tuple[bytes, str], tuple[dict[int, tuple[Any, Any]], int, int]
+        ] = OrderedDict()
+        self._gdn_hot_cache_bytes: int = 0
+        self._gdn_hot_cache_max_bytes: int = (
+            min(512 * 1024**2, self._hot_cache_max_bytes // 8)
+            if self._hot_cache_max_bytes > 0
+            else 0
+        )
 
         # Track which block hashes are queued for background write
         self._pending_write_hashes: set = set()
@@ -3052,6 +3125,7 @@ class PagedSSDCacheManager(CacheManager):
                 old = self._gdn_sidecar_index.remove(
                     source_block_hash, signature_digest
                 )
+                self._invalidate_hot_gdn_checkpoint(source_block_hash, signature_digest)
                 try:
                     # Temporarily remove the destination from LRU accounting so
                     # size enforcement cannot evict/unlink the checkpoint being
@@ -3168,6 +3242,131 @@ class PagedSSDCacheManager(CacheManager):
                 used_legacy_fp32_fallback=used_legacy_fp32_fallback,
             )
 
+    def _resolve_gdn_hot_signature_digest(
+        self, cache_signature: str, used_legacy_fp32_fallback: bool
+    ) -> str:
+        candidates = self._gdn_signature_candidates(cache_signature)
+        if used_legacy_fp32_fallback and len(candidates) > 1:
+            return self._gdn_signature_digest(candidates[1])
+        return self._gdn_signature_digest(candidates[0])
+
+    def _invalidate_hot_gdn_checkpoint(
+        self, source_block_hash: bytes, signature_digest: str | None = None
+    ) -> None:
+        with self._hot_cache_lock:
+            if not self._gdn_hot_cache:
+                return
+            if signature_digest is not None:
+                old = self._gdn_hot_cache.pop(
+                    (source_block_hash, signature_digest), None
+                )
+                if old is not None:
+                    self._gdn_hot_cache_bytes = max(
+                        0, self._gdn_hot_cache_bytes - old[1]
+                    )
+                return
+            to_drop = [
+                key
+                for key in self._gdn_hot_cache
+                if key[0] == source_block_hash
+            ]
+            for key in to_drop:
+                old = self._gdn_hot_cache.pop(key, None)
+                if old is not None:
+                    self._gdn_hot_cache_bytes = max(
+                        0, self._gdn_hot_cache_bytes - old[1]
+                    )
+
+    def _clear_hot_gdn_cache(self) -> None:
+        with self._hot_cache_lock:
+            self._gdn_hot_cache.clear()
+            self._gdn_hot_cache_bytes = 0
+
+    def get_hot_gdn_checkpoint(
+        self, source_block_hash: bytes, cache_signature: str
+    ) -> tuple[dict[int, tuple[Any, Any]] | None, int, GDNCheckpointLookup] | None:
+        """Resolve a GDN sidecar via the index and serve from Hot RAM if cached.
+
+        Returns ``None`` when no indexed sidecar exists on disk, or
+        ``(payloads_or_none, dequantized_count, lookup)`` when a sidecar exists.
+        """
+        lookup = self.get_gdn_checkpoint_file_with_diagnostic(
+            source_block_hash, cache_signature
+        )
+        if lookup is None:
+            return None
+        if self._gdn_hot_cache_max_bytes <= 0:
+            return None, 0, lookup
+        sig_digest = self._resolve_gdn_hot_signature_digest(
+            cache_signature, lookup.used_legacy_fp32_fallback
+        )
+        key = (source_block_hash, sig_digest)
+        with self._hot_cache_lock:
+            entry = self._gdn_hot_cache.get(key)
+            if entry is None:
+                return None, 0, lookup
+            self._gdn_hot_cache.move_to_end(key)
+            payloads, _size_bytes, dequant_count = entry
+            return payloads, dequant_count, lookup
+
+    def put_hot_gdn_checkpoint(
+        self,
+        source_block_hash: bytes,
+        cache_signature: str,
+        payloads: dict[int, tuple[Any, Any]],
+        *,
+        used_legacy_fp32_fallback: bool = False,
+        dequantized_count: int = 0,
+    ) -> None:
+        """Retain validated concrete GDN sidecar tensors in bounded Hot RAM."""
+        if (
+            self._gdn_hot_cache_max_bytes <= 0
+            or not isinstance(source_block_hash, bytes)
+            or not source_block_hash
+            or not payloads
+        ):
+            return
+        size_bytes = 0
+        for cache_vals, _meta in payloads.values():
+            elems = (
+                cache_vals[2]
+                if isinstance(cache_vals, tuple)
+                and len(cache_vals) >= 3
+                and cache_vals[0] == "__nstate__"
+                else cache_vals
+            )
+            if isinstance(elems, (list, tuple)):
+                for arr in elems:
+                    if HAS_MLX and isinstance(arr, mx.array):
+                        size_bytes += int(arr.nbytes)
+        if size_bytes <= 0 or size_bytes > self._gdn_hot_cache_max_bytes:
+            return
+        sig_digest = self._resolve_gdn_hot_signature_digest(
+            cache_signature, used_legacy_fp32_fallback
+        )
+        key = (source_block_hash, sig_digest)
+        with self._hot_cache_lock:
+            old = self._gdn_hot_cache.pop(key, None)
+            if old is not None:
+                self._gdn_hot_cache_bytes = max(
+                    0, self._gdn_hot_cache_bytes - old[1]
+                )
+            while (
+                self._gdn_hot_cache
+                and self._gdn_hot_cache_bytes + size_bytes
+                > self._gdn_hot_cache_max_bytes
+            ):
+                _, (_, ev_size, _) = self._gdn_hot_cache.popitem(last=False)
+                self._gdn_hot_cache_bytes = max(
+                    0, self._gdn_hot_cache_bytes - ev_size
+                )
+            self._gdn_hot_cache[key] = (
+                dict(payloads),
+                size_bytes,
+                int(dequantized_count),
+            )
+            self._gdn_hot_cache_bytes += size_bytes
+
     def peek_gdn_checkpoint_path(
         self, source_block_hash: bytes, cache_signature: str
     ) -> Path | None:
@@ -3238,6 +3437,9 @@ class PagedSSDCacheManager(CacheManager):
                     break
             if metadata is None:
                 return False
+            self._invalidate_hot_gdn_checkpoint(
+                source_block_hash, metadata.cache_signature_digest
+            )
             try:
                 deleted = self._unlink_gdn_sidecar_file(metadata)
                 if not deleted:
@@ -5086,6 +5288,187 @@ class PagedSSDCacheManager(CacheManager):
                 )
             return None, None
 
+    def load_blocks_raw_batch(
+        self,
+        block_hashes: list[bytes],
+        *,
+        promote_to_hot_cache: bool = True,
+    ) -> list[tuple[dict[str, tuple[Any, str, list[int]]], dict[str, str], dict[str, Any]]] | None:
+        """Resolve a prefix chain of blocks into raw tensor byte views.
+
+        Checks hot cache and pending-write buffers first, then reads any
+        SSD-resident safetensors files in parallel using pure-CPU file I/O
+        (zero MLX/Metal calls from worker threads) and promotes them directly
+        into ``_hot_cache`` without a GPU->CPU extraction round-trip.
+
+        Returns ``None`` when the caller should fall back to the per-block
+        ``load_block_with_metadata()`` path (e.g., mocked ``mx.load``,
+        overridden loader, or legacy ``arrays``-only hot-cache entry).
+        """
+        if not HAS_MLX or not block_hashes:
+            return None
+        # Respect test monkeypatches on mx.load or load_block_with_metadata.
+        if (
+            getattr(mx.load, "__module__", "") != "mlx.core"
+            or type(self).load_block_with_metadata
+            is not PagedSSDCacheManager.load_block_with_metadata
+            or "load_block_with_metadata" in self.__dict__
+        ):
+            return None
+
+        resolved: list[Any] = [None] * len(block_hashes)
+        cold_jobs: list[tuple[int, bytes, PagedSSDBlockMetadata]] = []
+        valid_len = len(block_hashes)
+
+        for idx, block_hash in enumerate(block_hashes):
+            entry = self._hot_cache_get(block_hash)
+            if entry is not None:
+                if "tensors_raw" not in entry:
+                    return None
+                resolved[idx] = ("hot", block_hash, entry)
+                continue
+            entry = self._pending_write_buffer_get(block_hash)
+            if entry is not None:
+                if "tensors_raw" not in entry:
+                    return None
+                resolved[idx] = ("pending", block_hash, entry)
+                continue
+            block_metadata = self._index.get(block_hash)
+            if block_metadata is None or not block_metadata.file_path.exists():
+                if block_metadata is not None:
+                    logger.warning(f"SSD cache file missing: {block_metadata.file_path}")
+                    self._index.remove(block_hash)
+                self._stats["misses"] += 1
+                valid_len = idx
+                break
+            cold_jobs.append((idx, block_hash, block_metadata))
+
+        cold_results: dict[int, tuple[dict[str, Any], dict[str, str]] | None] = {}
+        if cold_jobs:
+            if len(cold_jobs) >= 2:
+                paths = [meta.file_path for _, _, meta in cold_jobs]
+                parsed_list = list(
+                    _get_tensor_io_executor().map(_read_safetensors_raw, paths)
+                )
+            else:
+                parsed_list = [_read_safetensors_raw(cold_jobs[0][2].file_path)]
+            for (idx, _h, _meta), parsed in zip(cold_jobs, parsed_list):
+                cold_results[idx] = parsed
+
+        out: list[
+            tuple[dict[str, tuple[Any, str, list[int]]], dict[str, str], dict[str, Any]]
+        ] = []
+        for idx in range(valid_len):
+            item = resolved[idx]
+            if item is not None:
+                kind, block_hash, entry = item
+                blk_meta = entry["block_metadata"]
+                metadata_dict = {
+                    "num_layers": entry["num_layers"],
+                    "token_count": blk_meta.token_count,
+                    "model_name": blk_meta.model_name,
+                    "block_size": blk_meta.block_size,
+                    "cache_signature": blk_meta.cache_signature,
+                    "parent_hash": blk_meta.parent_hash,
+                    "layer_cache_types": entry["layer_cache_types"],
+                    "layer_meta_states": blk_meta.layer_meta_states,
+                }
+                self._index.touch(block_hash)
+                self._stats["loads"] += 1
+                self._stats["hits"] += 1
+                self._stats["hot_cache_hits"] += 1
+                if kind == "pending" and promote_to_hot_cache:
+                    self._promote_pending_write_to_hot_cache(block_hash, entry)
+                out.append(
+                    (entry["tensors_raw"], entry.get("file_metadata") or {}, metadata_dict)
+                )
+                continue
+
+            # Cold SSD block loaded in parallel above.
+            block_hash = block_hashes[idx]
+            block_metadata = next(
+                (m for j, _, m in cold_jobs if j == idx), None
+            )
+            if block_metadata is None:
+                break
+            parsed = cold_results.get(idx)
+            if parsed is None:
+                file_path = block_metadata.file_path
+                if not file_path.exists():
+                    self._index.remove(block_hash)
+                    self._stats["misses"] += 1
+                else:
+                    logger.error(
+                        "Failed to read SSD cache block %s via raw reader",
+                        block_hash.hex()[:16],
+                    )
+                    self._stats["errors"] += 1
+                    self._index.remove(block_hash)
+                    with contextlib.suppress(Exception):
+                        file_path.unlink()
+                break
+
+            tensors_raw, file_metadata = parsed
+            if (
+                file_metadata
+                and file_metadata.get("omlx_cache_format_version")
+                not in _READABLE_CACHE_FORMAT_VERSIONS
+            ):
+                self._index.remove(block_hash)
+                self._stats["misses"] += 1
+                break
+
+            layer_cache_types = block_metadata.layer_cache_types
+            if (
+                not layer_cache_types
+                and file_metadata
+                and "layer_cache_types" in file_metadata
+            ):
+                try:
+                    layer_cache_types = json.loads(file_metadata["layer_cache_types"])
+                except (json.JSONDecodeError, TypeError):
+                    layer_cache_types = None
+
+            metadata_dict = {
+                "num_layers": block_metadata.num_layers,
+                "token_count": block_metadata.token_count,
+                "model_name": block_metadata.model_name,
+                "block_size": block_metadata.block_size,
+                "cache_signature": block_metadata.cache_signature,
+                "parent_hash": block_metadata.parent_hash,
+                "layer_cache_types": layer_cache_types,
+                "layer_meta_states": block_metadata.layer_meta_states,
+            }
+            if not metadata_dict["layer_meta_states"] and file_metadata:
+                if "layer_meta_states" in file_metadata:
+                    try:
+                        raw_meta = json.loads(file_metadata["layer_meta_states"])
+                        metadata_dict["layer_meta_states"] = [
+                            tuple(m) if m else () for m in raw_meta
+                        ]
+                    except (json.JSONDecodeError, TypeError):
+                        pass
+
+            self._index.touch(block_hash)
+            self._stats["loads"] += 1
+            self._stats["hits"] += 1
+
+            if self._hot_cache_enabled and promote_to_hot_cache:
+                hot_entry = {
+                    "tensors_raw": tensors_raw,
+                    "file_metadata": file_metadata,
+                    "num_layers": block_metadata.num_layers,
+                    "layer_cache_types": layer_cache_types,
+                    "block_metadata": block_metadata,
+                    "dirty": False,
+                }
+                self._hot_cache_put(block_hash, hot_entry)
+                self._stats["hot_cache_promotions"] += 1
+
+            out.append((tensors_raw, file_metadata, metadata_dict))
+
+        return out
+
     def prefetch_candidates(self, block_hashes: list[bytes]) -> list[tuple[Path, int]]:
         """Return (file, size) for the leading blocks that only the SSD holds.
 
@@ -5828,6 +6211,8 @@ class PagedSSDCacheManager(CacheManager):
             entries = list(self._hot_cache.items())
             self._hot_cache.clear()
             self._hot_cache_total_bytes = 0
+            self._gdn_hot_cache.clear()
+            self._gdn_hot_cache_bytes = 0
         if self._hot_cache_budget is not None:
             self._hot_cache_budget.forget_owner(self)
         flushed = 0
@@ -5863,12 +6248,17 @@ class PagedSSDCacheManager(CacheManager):
         protected_hashes = protected_hashes or set()
 
         if self._hot_cache_budget is not None:
+            if target_bytes == 0 or self._hot_cache_budget.total_bytes > target_bytes:
+                self._clear_hot_gdn_cache()
             return self._hot_cache_budget.shrink_to(
                 target_bytes, protected_hashes=protected_hashes
             )
 
         evicted_entries: list[tuple[bytes, dict, int]] = []
         with self._hot_cache_lock:
+            if target_bytes == 0 or self._hot_cache_total_bytes > target_bytes:
+                self._gdn_hot_cache.clear()
+                self._gdn_hot_cache_bytes = 0
             while self._hot_cache_total_bytes > target_bytes and self._hot_cache:
                 victim_hash = None
                 for block_hash in self._hot_cache:
@@ -5916,6 +6306,8 @@ class PagedSSDCacheManager(CacheManager):
 
             # Another manager's clear may already have deleted these files.
             with self._hot_cache_lock:
+                self._gdn_hot_cache.clear()
+                self._gdn_hot_cache_bytes = 0
                 clean = [
                     block_hash
                     for block_hash, entry in self._hot_cache.items()
@@ -6189,6 +6581,8 @@ class PagedSSDCacheManager(CacheManager):
         with self._hot_cache_lock:
             self._hot_cache.clear()
             self._hot_cache_total_bytes = 0
+            self._gdn_hot_cache.clear()
+            self._gdn_hot_cache_bytes = 0
         if self._hot_cache_budget is not None:
             self._hot_cache_budget.forget_owner(self)
         self._ssd_directory = None

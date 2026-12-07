@@ -16,6 +16,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
+import numpy as np
+
 from ..utils.fatal import is_command_buffer_error
 from ..utils.metal_sync import _sync_and_clear_cache
 
@@ -47,7 +49,10 @@ from .paged_ssd_cache import (
     _PACKED_CACHE_TYPES,
     _PM_BOUNDARY_SUB_CLASSES,
     _PM_SLICEABLE_SUB_CLASSES,
+    _ST_DTYPE_ITEMSIZE,
+    _ST_DTYPE_TO_ALLOC_MX,
     PagedSSDCacheManager,
+    _get_tensor_io_executor,
     _validate_affine_meta,
 )
 from .pooling_delta import POOLING_CACHE_DELTA_CLASS
@@ -56,6 +61,85 @@ from .type_registry import CacheTypeRegistry
 
 # Shared with class-level signature eligibility.
 _PM_SAFE_NON_SLICEABLE_SUBS = _PM_BOUNDARY_SUB_CLASSES
+_DIRECT_SCATTER_FALLBACK = object()
+
+
+def _scatter_raw_layer_job(job: tuple[Any, ...]) -> None:
+    """Pure-CPU worker scattering multi-block raw tensor slices into pre-sized views."""
+    kind = job[0]
+    if kind == "qsa":
+        (
+            _,
+            k_mv,
+            v_mv,
+            ik_mv,
+            ip_mv,
+            kv_cap,
+            idx_cap,
+            bh,
+            b_dim,
+            c_dim,
+            dk_bytes,
+            dv_bytes,
+            di_bytes,
+            ip_itemsize,
+            slices,
+        ) = job
+        k_u8 = np.frombuffer(k_mv, dtype=np.uint8).reshape(bh, kv_cap, dk_bytes)
+        v_u8 = np.frombuffer(v_mv, dtype=np.uint8).reshape(bh, kv_cap, dv_bytes)
+        ik_u8 = np.frombuffer(ik_mv, dtype=np.uint8).reshape(b_dim, idx_cap, di_bytes)
+        if c_dim == 1:
+            ip_u8 = np.frombuffer(ip_mv, dtype=np.uint8).reshape(
+                b_dim, idx_cap, ip_itemsize
+            )
+        else:
+            ip_u8 = np.frombuffer(ip_mv, dtype=np.uint8).reshape(
+                3, b_dim, idx_cap, ip_itemsize
+            )
+        off = 0
+        for blk_len, k_raw, v_raw, ik_raw, ip_raw in slices:
+            np.copyto(
+                k_u8[:, off : off + blk_len, :],
+                np.frombuffer(k_raw, dtype=np.uint8).reshape(bh, blk_len, dk_bytes),
+            )
+            np.copyto(
+                v_u8[:, off : off + blk_len, :],
+                np.frombuffer(v_raw, dtype=np.uint8).reshape(bh, blk_len, dv_bytes),
+            )
+            np.copyto(
+                ik_u8[:, off : off + blk_len, :],
+                np.frombuffer(ik_raw, dtype=np.uint8).reshape(b_dim, blk_len, di_bytes),
+            )
+            if c_dim == 1:
+                np.copyto(
+                    ip_u8[:, off : off + blk_len, :],
+                    np.frombuffer(ip_raw, dtype=np.uint8).reshape(
+                        b_dim, blk_len, ip_itemsize
+                    ),
+                )
+            else:
+                np.copyto(
+                    ip_u8[:, :, off : off + blk_len, :],
+                    np.frombuffer(ip_raw, dtype=np.uint8)
+                    .reshape(b_dim, 3, blk_len, ip_itemsize)
+                    .transpose(1, 0, 2, 3),
+                )
+            off += blk_len
+    elif kind == "kv":
+        _, k_mv, v_mv, kv_cap, bh, dk_bytes, dv_bytes, slices = job
+        k_u8 = np.frombuffer(k_mv, dtype=np.uint8).reshape(bh, kv_cap, dk_bytes)
+        v_u8 = np.frombuffer(v_mv, dtype=np.uint8).reshape(bh, kv_cap, dv_bytes)
+        off = 0
+        for blk_len, k_raw, v_raw in slices:
+            np.copyto(
+                k_u8[:, off : off + blk_len, :],
+                np.frombuffer(k_raw, dtype=np.uint8).reshape(bh, blk_len, dk_bytes),
+            )
+            np.copyto(
+                v_u8[:, off : off + blk_len, :],
+                np.frombuffer(v_raw, dtype=np.uint8).reshape(bh, blk_len, dv_bytes),
+            )
+            off += blk_len
 
 
 def cachelist_pm_member_plan(
@@ -301,6 +385,7 @@ class BlockAwarePrefixCache(CacheManager):
             Callable[[Any], list[dict[str, Any]] | None] | None
         ) = None
         self._exact_gdn_checkpoint_writer: Callable[..., bool] | None = None
+        self._supports_presized_reconstruct: bool = True
 
         # Expected number of layers for cache validation
         self.expected_num_layers = self._get_model_num_layers(model)
@@ -585,6 +670,66 @@ class BlockAwarePrefixCache(CacheManager):
                 block_hash.hex()[:16],
             )
             return False
+
+    def _is_stock_gdn_loader(self) -> bool:
+        """True when ``_gdn_checkpoint_loader`` is the stock SSD store loader."""
+        loader = self._gdn_checkpoint_loader
+        if loader is None:
+            return False
+        owner = getattr(loader, "__self__", None)
+        return (
+            getattr(loader, "__name__", "") == "load_file"
+            and owner is not None
+            and type(owner).__name__ == "BoundarySnapshotSSDStore"
+        )
+
+    def _warm_hot_gdn_checkpoint(
+        self,
+        block_hash: bytes,
+        layer_cache_types: list[str] | tuple[str, ...] | None,
+    ) -> None:
+        """Populate the bounded Hot-RAM GDN LRU off the critical path after store."""
+        manager = self.paged_ssd_cache
+        if (
+            manager is None
+            or not layer_cache_types
+            or not self._is_stock_gdn_loader()
+            or getattr(manager, "_gdn_hot_cache_max_bytes", 0) <= 0
+            or getattr(manager, "_gdn_sidecar_state_dtype", "fp32") != "fp32"
+        ):
+            return
+        sig_builder = getattr(manager, "gdn_cache_signature_for", None) or getattr(
+            manager, "cache_signature_for", None
+        )
+        peek_fn = getattr(manager, "peek_gdn_checkpoint_path", None)
+        put_fn = getattr(manager, "put_hot_gdn_checkpoint", None)
+        if not (callable(sig_builder) and callable(peek_fn) and callable(put_fn)):
+            return
+        try:
+            cache_sig = sig_builder(
+                model_name=self.paged_cache.model_name,
+                num_layers=len(layer_cache_types),
+                block_size=self.block_size,
+                layer_cache_types=layer_cache_types,
+            )
+            sidecar_path = peek_fn(block_hash, cache_sig)
+            if sidecar_path is None:
+                return
+            snapshot = self._gdn_checkpoint_loader(sidecar_path)
+            if snapshot is None:
+                return
+            payloads = self._validated_gdn_snapshot_layers(snapshot, layer_cache_types)
+            if payloads is None:
+                return
+            put_fn(
+                block_hash,
+                cache_sig,
+                payloads,
+                used_legacy_fp32_fallback=False,
+                dequantized_count=0,
+            )
+        except Exception:
+            logger.debug("Hot GDN sidecar warm skipped", exc_info=True)
 
     def _get_model_num_layers(self, model: Any) -> int:
         """
@@ -1681,6 +1826,10 @@ class BlockAwarePrefixCache(CacheManager):
                                 block_table.block_ids.pop()
                                 block_table.num_tokens -= len(block_tokens)
                                 break
+                            if hot_cache_write_back and not is_exact_split_block:
+                                self._warm_hot_gdn_checkpoint(
+                                    block.block_hash, layer_cache_types
+                                )
                         blocks_saved_to_ssd += 1
                         if is_last_block:
                             tip_block_saved = True
@@ -3379,10 +3528,733 @@ class BlockAwarePrefixCache(CacheManager):
 
         return self.paged_ssd_cache.preload_matched_blocks(block_hashes)
 
+    def _resolve_split_gdn_sidecar(
+        self,
+        block_ids: list[int],
+        layer_cache_types: list[str],
+        *,
+        promote_to_hot_cache: bool,
+    ) -> tuple[int, dict[int, tuple[Any, Any]], dict[str, Any]] | None:
+        """Select the newest compatible split-GDN sidecar, checking Hot RAM first."""
+        signature_builder = getattr(
+            self.paged_ssd_cache, "gdn_cache_signature_for", None
+        )
+        if not callable(signature_builder):
+            signature_builder = getattr(
+                self.paged_ssd_cache, "cache_signature_for", None
+            )
+        sidecar_lookup_getter = getattr(
+            self.paged_ssd_cache,
+            "get_gdn_checkpoint_file_with_diagnostic",
+            None,
+        )
+        sidecar_getter = getattr(
+            self.paged_ssd_cache, "get_gdn_checkpoint_file", None
+        )
+        if not callable(signature_builder) or (
+            not callable(sidecar_lookup_getter) and not callable(sidecar_getter)
+        ):
+            logger.warning(
+                "Split GDN cache enabled but sidecar manager API is unavailable"
+            )
+            return None
+
+        cache_signature = signature_builder(
+            model_name=self.paged_cache.model_name,
+            num_layers=len(layer_cache_types or []),
+            block_size=self.block_size,
+            layer_cache_types=layer_cache_types,
+        )
+        use_hot_gdn = (
+            promote_to_hot_cache
+            and self._is_stock_gdn_loader()
+            and callable(getattr(self.paged_ssd_cache, "get_hot_gdn_checkpoint", None))
+            and callable(getattr(self.paged_ssd_cache, "put_hot_gdn_checkpoint", None))
+        )
+        for idx in range(len(block_ids) - 1, -1, -1):
+            block = self.paged_cache.allocated_blocks.get(block_ids[idx])
+            if block is None or block.block_hash is None:
+                continue
+            for _attempt in range(2):
+                lookup_diagnostic = None
+                hot_payloads = None
+                hot_dequant = 0
+                used_fallback_flag = False
+                load_started = time.perf_counter()
+                if use_hot_gdn:
+                    hot_res = self.paged_ssd_cache.get_hot_gdn_checkpoint(
+                        block.block_hash, cache_signature
+                    )
+                    if hot_res is None:
+                        break
+                    hot_payloads, hot_dequant, lookup = hot_res
+                    checkpoint_path = getattr(lookup, "file_path", None)
+                    used_fallback_flag = bool(
+                        getattr(lookup, "used_legacy_fp32_fallback", False)
+                    )
+                    if checkpoint_path is not None:
+                        lookup_diagnostic = {
+                            "requested_state_dtype": getattr(
+                                lookup, "requested_state_dtype", None
+                            ),
+                            "effective_state_codec": getattr(
+                                lookup, "effective_state_codec", None
+                            ),
+                            "used_legacy_fp32_fallback": getattr(
+                                lookup, "used_legacy_fp32_fallback", None
+                            ),
+                        }
+                elif callable(sidecar_lookup_getter):
+                    lookup = sidecar_lookup_getter(block.block_hash, cache_signature)
+                    checkpoint_path = (
+                        getattr(lookup, "file_path", None)
+                        if lookup is not None
+                        else None
+                    )
+                    used_fallback_flag = bool(
+                        getattr(lookup, "used_legacy_fp32_fallback", False)
+                        if lookup is not None
+                        else False
+                    )
+                    if checkpoint_path is not None:
+                        lookup_diagnostic = {
+                            "requested_state_dtype": getattr(
+                                lookup, "requested_state_dtype", None
+                            ),
+                            "effective_state_codec": getattr(
+                                lookup, "effective_state_codec", None
+                            ),
+                            "used_legacy_fp32_fallback": getattr(
+                                lookup, "used_legacy_fp32_fallback", None
+                            ),
+                        }
+                else:
+                    checkpoint_path = sidecar_getter(block.block_hash, cache_signature)
+
+                if checkpoint_path is None:
+                    break
+
+                if hot_payloads is not None:
+                    candidate_payloads = hot_payloads
+                    dequant_delta = (
+                        hot_dequant
+                        if self._gdn_dequantization_count() is not None
+                        else None
+                    )
+                    load_latency_ms = (time.perf_counter() - load_started) * 1000.0
+                else:
+                    if self._gdn_checkpoint_loader is None:
+                        logger.warning(
+                            "Split GDN cache enabled without checkpoint loader"
+                        )
+                        return None
+                    load_started = time.perf_counter()
+                    dequantizations_before = self._gdn_dequantization_count()
+                    snapshot = self._gdn_checkpoint_loader(checkpoint_path)
+                    dequantizations_after = self._gdn_dequantization_count()
+                    load_latency_ms = (time.perf_counter() - load_started) * 1000.0
+                    if snapshot is None:
+                        forgetter = getattr(
+                            self.paged_ssd_cache, "forget_gdn_checkpoint", None
+                        )
+                        if callable(forgetter):
+                            forgetter(block.block_hash, cache_signature)
+                        continue
+                    candidate_payloads = self._validated_gdn_snapshot_layers(
+                        snapshot, layer_cache_types
+                    )
+                    if candidate_payloads is None:
+                        logger.warning(
+                            "Ignoring structurally invalid recurrent checkpoint "
+                            "for block %s",
+                            block.block_id,
+                        )
+                        forgetter = getattr(
+                            self.paged_ssd_cache, "forget_gdn_checkpoint", None
+                        )
+                        if callable(forgetter):
+                            forgetter(block.block_hash, cache_signature)
+                        continue
+                    dequant_delta = (
+                        max(0, dequantizations_after - dequantizations_before)
+                        if dequantizations_before is not None
+                        and dequantizations_after is not None
+                        else None
+                    )
+                    if use_hot_gdn:
+                        self.paged_ssd_cache.put_hot_gdn_checkpoint(
+                            block.block_hash,
+                            cache_signature,
+                            candidate_payloads,
+                            used_legacy_fp32_fallback=used_fallback_flag,
+                            dequantized_count=int(dequant_delta or 0),
+                        )
+
+                chosen_endpoint_tokens = sum(
+                    self.paged_cache.allocated_blocks[bid].token_count
+                    for bid in block_ids[: idx + 1]
+                    if bid in self.paged_cache.allocated_blocks
+                )
+                source_hash = block.block_hash
+                diagnostic = {
+                    "chosen_endpoint_tokens": chosen_endpoint_tokens,
+                    "checkpoint_load_latency_ms": round(load_latency_ms, 3),
+                    "walkback_blocks": len(block_ids) - idx - 1,
+                    "source_block_hash": (
+                        source_hash.hex()[:16]
+                        if isinstance(source_hash, (bytes, bytearray))
+                        else str(source_hash)[:16]
+                    ),
+                    "requested_state_dtype": (lookup_diagnostic or {}).get(
+                        "requested_state_dtype"
+                    ),
+                    "effective_state_codec": (lookup_diagnostic or {}).get(
+                        "effective_state_codec"
+                    ),
+                    "used_legacy_fp32_fallback": (lookup_diagnostic or {}).get(
+                        "used_legacy_fp32_fallback"
+                    ),
+                    "dequantized_state_count": dequant_delta,
+                }
+                return idx, candidate_payloads, diagnostic
+
+        logger.info("Split GDN restore found no compatible recurrent checkpoint")
+        return None
+
+    def _try_fast_direct_scatter_reconstruct(
+        self,
+        block_table: BlockTable,
+        layer_cache_types: list[str],
+        *,
+        split_gdn_expected: bool,
+        promote_to_hot_cache: bool,
+        reserve_tokens: int,
+    ) -> Any:
+        """Direct-scatter restore from raw block bytes straight into pre-sized KV/QSA caches.
+
+        Eliminates per-block intermediate MLX arrays, per-layer ``mx.concatenate``,
+        and the subsequent ``_reserve_prefill_capacity`` / indexer double-copy, while
+        reading cold SSD blocks in parallel on CPU threads.
+
+        Returns reconstructed cache list on success, ``None`` on a definitive
+        restore failure, or ``_DIRECT_SCATTER_FALLBACK`` if not eligible.
+        """
+        raw_loader = getattr(self.paged_ssd_cache, "load_blocks_raw_batch", None)
+        if not callable(raw_loader):
+            return _DIRECT_SCATTER_FALLBACK
+
+        # Eligibility: pure QSAKVCache/KVCache (+ split-GDN ArraysCache).
+        canonical_types = self._canonical_layer_cache_types(layer_cache_types) or []
+        if not canonical_types:
+            return _DIRECT_SCATTER_FALLBACK
+        has_qsa = False
+        has_kv = False
+        has_arrays = False
+        for t in canonical_types:
+            if t == "QSAKVCache":
+                has_qsa = True
+            elif t == "KVCache":
+                has_kv = True
+            elif CacheTypeRegistry.is_arrays_family(t):
+                has_arrays = True
+            else:
+                return _DIRECT_SCATTER_FALLBACK
+        if has_arrays and not split_gdn_expected:
+            return _DIRECT_SCATTER_FALLBACK
+        if not (has_qsa or has_kv):
+            return _DIRECT_SCATTER_FALLBACK
+
+        # Resolve block list up to first missing metadata entry.
+        req_blocks: list[CacheBlock] = []
+        req_hashes: list[bytes] = []
+        for bid in block_table.block_ids:
+            blk = self.paged_cache.allocated_blocks.get(bid)
+            if blk is None or blk.block_hash is None:
+                break
+            req_blocks.append(blk)
+            req_hashes.append(blk.block_hash)
+        if not req_hashes:
+            return _DIRECT_SCATTER_FALLBACK
+
+        raw_blocks = raw_loader(
+            req_hashes, promote_to_hot_cache=promote_to_hot_cache
+        )
+        if raw_blocks is None:
+            return _DIRECT_SCATTER_FALLBACK
+
+        # If a block failed to load from tiered cache, forget its hash so future
+        # lookups do not repeat a dead hit.
+        if len(raw_blocks) < len(req_blocks):
+            missing_blk = req_blocks[len(raw_blocks)]
+            if missing_blk.block_hash is not None:
+                self.paged_cache.cached_block_hash_to_block.pop(
+                    missing_blk.block_hash, missing_blk.block_id
+                )
+                self.paged_cache._notify_hash_dropped(missing_blk.block_hash)
+
+        # Validate per-block metadata identically to the stock restore loop.
+        current_model_name = self.paged_cache.model_name
+        signature_gate = getattr(
+            self.paged_ssd_cache, "is_signature_compatible", None
+        )
+        valid_entries: list[
+            tuple[CacheBlock, dict[str, tuple[Any, str, list[int]]], dict[str, str], dict[str, Any]]
+        ] = []
+        for idx, (tensors_raw, file_metadata, block_metadata) in enumerate(raw_blocks):
+            blk = req_blocks[idx]
+            if not block_metadata:
+                self._forget_incompatible_ssd_block(blk.block_hash, blk.block_id)
+                break
+            if current_model_name:
+                block_model_name = block_metadata.get("model_name", "")
+                if not block_model_name or block_model_name != current_model_name:
+                    self._forget_incompatible_ssd_block(blk.block_hash)
+                    break
+            block_num_layers = block_metadata.get("num_layers", 0)
+            if (
+                self.expected_num_layers > 0
+                and block_num_layers > 0
+                and block_num_layers != self.expected_num_layers
+            ):
+                self._forget_incompatible_ssd_block(blk.block_hash)
+                break
+            if "block_size" in block_metadata:
+                bsize = block_metadata.get("block_size", 0)
+                if (bsize and bsize != self.block_size) or (
+                    not bsize and self.block_size
+                ):
+                    self._forget_incompatible_ssd_block(blk.block_hash)
+                    break
+            block_layer_types = block_metadata.get("layer_cache_types")
+            if (
+                block_layer_types is not None
+                and self._canonical_layer_cache_types(block_layer_types)
+                != canonical_types
+            ):
+                self._forget_incompatible_ssd_block(blk.block_hash, blk.block_id)
+                break
+            if callable(signature_gate) and not signature_gate(
+                block_metadata.get("cache_signature", "")
+            ):
+                self._forget_incompatible_ssd_block(blk.block_hash, blk.block_id)
+                break
+            valid_entries.append((blk, tensors_raw, file_metadata, block_metadata))
+
+        if not valid_entries:
+            for bid in block_table.block_ids:
+                self.paged_cache.free_block(bid)
+            block_table.block_ids.clear()
+            block_table.num_tokens = 0
+            return None
+
+        # Pre-validate raw tensor schemas across all candidate blocks BEFORE
+        # touching sidecar LRU or mutating block_table so fallback is lossless.
+        num_layers = len(canonical_types)
+        layer_specs: list[dict[str, Any] | None] = [None] * num_layers
+        for layer_idx, cname in enumerate(canonical_types):
+            if CacheTypeRegistry.is_arrays_family(cname):
+                continue
+            prefix = f"layer_{layer_idx}"
+            if cname == "QSAKVCache":
+                spec: dict[str, Any] | None = None
+                for blk, tr, fmeta, _bmeta in valid_entries:
+                    if fmeta.get(f"{prefix}_state_count") != "4":
+                        return _DIRECT_SCATTER_FALLBACK
+                    keys_names = [f"{prefix}_state_{k}" for k in range(4)]
+                    if any(
+                        (f"{kn}_none" in fmeta or f"{kn}_zero_dim" in fmeta or f"{kn}_nested" in fmeta)
+                        for kn in keys_names
+                    ):
+                        return _DIRECT_SCATTER_FALLBACK
+                    if any(kn not in tr for kn in keys_names):
+                        return _DIRECT_SCATTER_FALLBACK
+                    raws = [tr[kn] for kn in keys_names]
+                    k_raw, k_dt, k_sh = raws[0]
+                    v_raw, v_dt, v_sh = raws[1]
+                    ik_raw, ik_dt, ik_sh = raws[2]
+                    ip_raw, ip_dt, ip_sh = raws[3]
+                    if (
+                        len(k_sh) != 4
+                        or len(v_sh) != 4
+                        or len(ik_sh) != 3
+                        or len(ip_sh) != 3
+                        or ip_sh[1] not in (1, 3)
+                    ):
+                        return _DIRECT_SCATTER_FALLBACK
+                    blk_len = int(blk.token_count)
+                    if (
+                        blk_len <= 0
+                        or k_sh[2] != blk_len
+                        or v_sh[2] != blk_len
+                        or ik_sh[1] != blk_len
+                        or ip_sh[2] != blk_len
+                        or len({k_sh[0], v_sh[0], ik_sh[0], ip_sh[0]}) != 1
+                        or k_sh[1] != v_sh[1]
+                    ):
+                        return _DIRECT_SCATTER_FALLBACK
+                    for raw_b, dt, sh in raws:
+                        alloc_dt = _ST_DTYPE_TO_ALLOC_MX.get(dt)
+                        itemsize = _ST_DTYPE_ITEMSIZE.get(dt, 0)
+                        if (
+                            alloc_dt is None
+                            or itemsize <= 0
+                            or math.prod(sh) * itemsize != len(raw_b)
+                        ):
+                            return _DIRECT_SCATTER_FALLBACK
+                    cur = {
+                        "kind": "qsa",
+                        "b": int(k_sh[0]),
+                        "h": int(k_sh[1]),
+                        "c": int(ip_sh[1]),
+                        "dk": int(k_sh[3]),
+                        "dv": int(v_sh[3]),
+                        "di": int(ik_sh[2]),
+                        "dts": (k_dt, v_dt, ik_dt, ip_dt),
+                    }
+                    if spec is None:
+                        spec = cur
+                    elif cur != spec:
+                        return _DIRECT_SCATTER_FALLBACK
+                layer_specs[layer_idx] = spec
+            elif cname == "KVCache":
+                spec = None
+                for blk, tr, fmeta, _bmeta in valid_entries:
+                    if fmeta.get(f"{prefix}_state_count") == "2":
+                        kn, vn = f"{prefix}_state_0", f"{prefix}_state_1"
+                        if any(
+                            f"{n}_{m}" in fmeta
+                            for n in (kn, vn)
+                            for m in ("none", "zero_dim", "nested")
+                        ):
+                            return _DIRECT_SCATTER_FALLBACK
+                    elif f"{prefix}_state_count" not in fmeta:
+                        kn, vn = f"{prefix}_keys", f"{prefix}_values"
+                        if (
+                            f"{kn}_zero_dim" in fmeta
+                            or f"{vn}_zero_dim" in fmeta
+                        ):
+                            return _DIRECT_SCATTER_FALLBACK
+                    else:
+                        return _DIRECT_SCATTER_FALLBACK
+                    if kn not in tr or vn not in tr:
+                        return _DIRECT_SCATTER_FALLBACK
+                    k_raw, k_dt, k_sh = tr[kn]
+                    v_raw, v_dt, v_sh = tr[vn]
+                    blk_len = int(blk.token_count)
+                    if (
+                        len(k_sh) != 4
+                        or len(v_sh) != 4
+                        or blk_len <= 0
+                        or k_sh[2] != blk_len
+                        or v_sh[2] != blk_len
+                        or k_sh[0] != v_sh[0]
+                        or k_sh[1] != v_sh[1]
+                    ):
+                        return _DIRECT_SCATTER_FALLBACK
+                    for raw_b, dt, sh in ((k_raw, k_dt, k_sh), (v_raw, v_dt, v_sh)):
+                        alloc_dt = _ST_DTYPE_TO_ALLOC_MX.get(dt)
+                        itemsize = _ST_DTYPE_ITEMSIZE.get(dt, 0)
+                        if (
+                            alloc_dt is None
+                            or itemsize <= 0
+                            or math.prod(sh) * itemsize != len(raw_b)
+                        ):
+                            return _DIRECT_SCATTER_FALLBACK
+                    cur = {
+                        "kind": "kv",
+                        "b": int(k_sh[0]),
+                        "h": int(k_sh[1]),
+                        "dk": int(k_sh[3]),
+                        "dv": int(v_sh[3]),
+                        "dts": (k_dt, v_dt),
+                    }
+                    if spec is None:
+                        spec = cur
+                    elif cur != spec:
+                        return _DIRECT_SCATTER_FALLBACK
+                layer_specs[layer_idx] = spec
+
+        # Import target cache classes before touching block_table or sidecar state.
+        QSAKVCacheCls = None
+        KVCacheCls = None
+        if has_qsa:
+            try:
+                from ..patches.mlx_vlm_qwen4_exp_compat import (
+                    apply_mlx_vlm_qwen4_exp_compat_patch,
+                )
+
+                apply_mlx_vlm_qwen4_exp_compat_patch()
+                from mlx_vlm.models.qwen4_exp.language import QSAKVCache as _QSA
+
+                QSAKVCacheCls = _QSA
+            except Exception:
+                return _DIRECT_SCATTER_FALLBACK
+        if has_kv:
+            try:
+                from mlx_lm.models.cache import KVCache as _KV
+
+                KVCacheCls = _KV
+            except Exception:
+                return _DIRECT_SCATTER_FALLBACK
+
+        # Truncate block_table to validated prefix (mirrors lines 3747-3767).
+        valid_count = len(valid_entries)
+        if valid_count < len(block_table.block_ids):
+            for bid in block_table.block_ids[valid_count:]:
+                self.paged_cache.free_block(bid)
+            block_table.block_ids = block_table.block_ids[:valid_count]
+            block_table.num_tokens = sum(blk.token_count for blk, _, _, _ in valid_entries)
+
+        # Resolve split-GDN sidecar (before KV scatter, so walkback skips dropped blocks).
+        chosen_payloads: dict[int, tuple[Any, Any]] | None = None
+        if split_gdn_expected:
+            self._last_gdn_restore = None
+            resolved_gdn = self._resolve_split_gdn_sidecar(
+                block_table.block_ids,
+                layer_cache_types,
+                promote_to_hot_cache=promote_to_hot_cache,
+            )
+            if resolved_gdn is None:
+                return None
+            chosen_idx, chosen_payloads, chosen_diagnostic = resolved_gdn
+            if chosen_idx + 1 < len(valid_entries):
+                self._gdn_checkpoint_walkbacks += len(valid_entries) - chosen_idx - 1
+                for bid in block_table.block_ids[chosen_idx + 1 :]:
+                    self.paged_cache.free_block(bid)
+                valid_entries = valid_entries[: chosen_idx + 1]
+                block_table.block_ids = block_table.block_ids[: chosen_idx + 1]
+                block_table.num_tokens = sum(
+                    blk.token_count for blk, _, _, _ in valid_entries
+                )
+            self._last_gdn_restore = chosen_diagnostic
+            self._gdn_checkpoint_loads += 1
+
+        valid_token_count = sum(blk.token_count for blk, _, _, _ in valid_entries)
+        block_table.num_tokens = valid_token_count
+
+        # Pre-allocate target KV/QSA buffers ONCE at final reserved capacity.
+        allocs: list[mx.array] = []
+        layer_buffers: list[Any] = [None] * num_layers
+        for layer_idx, spec in enumerate(layer_specs):
+            if spec is None:
+                continue
+            if spec["kind"] == "qsa":
+                b_dim, h_dim, c_dim = spec["b"], spec["h"], spec["c"]
+                dk, dv, di = spec["dk"], spec["dv"], spec["di"]
+                k_dt, v_dt, ik_dt, ip_dt = spec["dts"]
+                step = int(getattr(QSAKVCacheCls, "step", 8192) or 8192)
+                idx_step = int(getattr(QSAKVCacheCls, "index_step", 8192) or 8192)
+                if reserve_tokens > valid_token_count:
+                    kv_cap = (-(-int(reserve_tokens) // step) + 1) * step
+                    idx_cap = ((int(reserve_tokens) + idx_step - 1) // idx_step) * idx_step
+                    kv_presized = kv_cap > valid_token_count
+                    idx_presized = idx_cap > valid_token_count
+                else:
+                    kv_cap = valid_token_count
+                    idx_cap = valid_token_count
+                    kv_presized = False
+                    idx_presized = False
+                k_buf = mx.empty((b_dim, h_dim, kv_cap, dk), dtype=_ST_DTYPE_TO_ALLOC_MX[k_dt])
+                v_buf = mx.empty((b_dim, h_dim, kv_cap, dv), dtype=_ST_DTYPE_TO_ALLOC_MX[v_dt])
+                ik_buf = mx.empty((b_dim, idx_cap, di), dtype=_ST_DTYPE_TO_ALLOC_MX[ik_dt])
+                ip_shape = (b_dim, idx_cap) if c_dim == 1 else (3, b_dim, idx_cap)
+                ip_buf = mx.empty(ip_shape, dtype=_ST_DTYPE_TO_ALLOC_MX[ip_dt])
+                allocs.extend((k_buf, v_buf, ik_buf, ip_buf))
+                layer_buffers[layer_idx] = (
+                    "qsa",
+                    k_buf,
+                    v_buf,
+                    ik_buf,
+                    ip_buf,
+                    kv_cap,
+                    idx_cap,
+                    kv_presized,
+                    idx_presized,
+                    spec,
+                )
+            elif spec["kind"] == "kv":
+                b_dim, h_dim = spec["b"], spec["h"]
+                dk, dv = spec["dk"], spec["dv"]
+                k_dt, v_dt = spec["dts"]
+                step = int(getattr(KVCacheCls, "step", 256) or 256)
+                if reserve_tokens > valid_token_count:
+                    kv_cap = ((int(reserve_tokens) + step - 1) // step) * step
+                else:
+                    kv_cap = valid_token_count
+                k_buf = mx.empty((b_dim, h_dim, kv_cap, dk), dtype=_ST_DTYPE_TO_ALLOC_MX[k_dt])
+                v_buf = mx.empty((b_dim, h_dim, kv_cap, dv), dtype=_ST_DTYPE_TO_ALLOC_MX[v_dt])
+                allocs.extend((k_buf, v_buf))
+                layer_buffers[layer_idx] = ("kv", k_buf, v_buf, kv_cap, spec)
+
+        # Single batched Metal allocation barrier for all layers.
+        if allocs:
+            mx.eval(*allocs)
+
+        # Scatter all blocks' raw bytes straight into the final Metal buffers in parallel.
+        opened_mvs: list[memoryview] = []
+        scatter_jobs: list[tuple[Any, ...]] = []
+        try:
+            for layer_idx, buf_info in enumerate(layer_buffers):
+                if buf_info is None:
+                    continue
+                prefix = f"layer_{layer_idx}"
+                if buf_info[0] == "qsa":
+                    (
+                        _,
+                        k_buf,
+                        v_buf,
+                        ik_buf,
+                        ip_buf,
+                        kv_cap,
+                        idx_cap,
+                        _kv_p,
+                        _idx_p,
+                        spec,
+                    ) = buf_info
+                    k_mv = memoryview(k_buf).cast("B")
+                    v_mv = memoryview(v_buf).cast("B")
+                    ik_mv = memoryview(ik_buf).cast("B")
+                    ip_mv = memoryview(ip_buf).cast("B")
+                    opened_mvs.extend((k_mv, v_mv, ik_mv, ip_mv))
+                    k_dt, v_dt, ik_dt, ip_dt = spec["dts"]
+                    slices = [
+                        (
+                            int(blk.token_count),
+                            tr[f"{prefix}_state_0"][0],
+                            tr[f"{prefix}_state_1"][0],
+                            tr[f"{prefix}_state_2"][0],
+                            tr[f"{prefix}_state_3"][0],
+                        )
+                        for blk, tr, _fm, _bm in valid_entries
+                    ]
+                    scatter_jobs.append(
+                        (
+                            "qsa",
+                            k_mv,
+                            v_mv,
+                            ik_mv,
+                            ip_mv,
+                            kv_cap,
+                            idx_cap,
+                            spec["b"] * spec["h"],
+                            spec["b"],
+                            spec["c"],
+                            spec["dk"] * _ST_DTYPE_ITEMSIZE[k_dt],
+                            spec["dv"] * _ST_DTYPE_ITEMSIZE[v_dt],
+                            spec["di"] * _ST_DTYPE_ITEMSIZE[ik_dt],
+                            _ST_DTYPE_ITEMSIZE[ip_dt],
+                            slices,
+                        )
+                    )
+                elif buf_info[0] == "kv":
+                    _, k_buf, v_buf, kv_cap, spec = buf_info
+                    k_mv = memoryview(k_buf).cast("B")
+                    v_mv = memoryview(v_buf).cast("B")
+                    opened_mvs.extend((k_mv, v_mv))
+                    k_dt, v_dt = spec["dts"]
+                    slices = []
+                    for blk, tr, fmeta, _bm in valid_entries:
+                        if fmeta.get(f"{prefix}_state_count") == "2":
+                            kn, vn = f"{prefix}_state_0", f"{prefix}_state_1"
+                        else:
+                            kn, vn = f"{prefix}_keys", f"{prefix}_values"
+                        slices.append((int(blk.token_count), tr[kn][0], tr[vn][0]))
+                    scatter_jobs.append(
+                        (
+                            "kv",
+                            k_mv,
+                            v_mv,
+                            kv_cap,
+                            spec["b"] * spec["h"],
+                            spec["dk"] * _ST_DTYPE_ITEMSIZE[k_dt],
+                            spec["dv"] * _ST_DTYPE_ITEMSIZE[v_dt],
+                            slices,
+                        )
+                    )
+            if len(scatter_jobs) >= 2:
+                list(_get_tensor_io_executor().map(_scatter_raw_layer_job, scatter_jobs))
+            else:
+                for job in scatter_jobs:
+                    _scatter_raw_layer_job(job)
+        finally:
+            for mv in opened_mvs:
+                mv.release()
+
+        # Assemble final per-layer cache objects.
+        reconstructed_caches: list[Any] = []
+        for layer_idx, cname in enumerate(canonical_types):
+            if CacheTypeRegistry.is_arrays_family(cname):
+                assert chosen_payloads is not None
+                cache_vals, meta_state = chosen_payloads[layer_idx]
+                if (
+                    isinstance(cache_vals, tuple)
+                    and len(cache_vals) >= 3
+                    and cache_vals[0] == "__nstate__"
+                ):
+                    elements = cache_vals[2]
+                else:
+                    elements = cache_vals
+                handler = CacheTypeRegistry.get_handler_by_class_name(
+                    layer_cache_types[layer_idx]
+                )
+                cache = handler.reconstruct_cache(
+                    {"states": list(elements)},
+                    meta_state,
+                    token_count=valid_token_count,
+                )
+                if cache is None:
+                    return None
+                reconstructed_caches.append(cache)
+                continue
+
+            buf_info = layer_buffers[layer_idx]
+            if buf_info[0] == "qsa":
+                (
+                    _,
+                    k_buf,
+                    v_buf,
+                    ik_buf,
+                    ip_buf,
+                    _kv_cap,
+                    _idx_cap,
+                    kv_presized,
+                    idx_presized,
+                    spec,
+                ) = buf_info
+                k_dt, v_dt, ik_dt, ip_dt = spec["dts"]
+                k_arr = k_buf.view(mx.bfloat16) if k_dt == "BF16" else k_buf
+                v_arr = v_buf.view(mx.bfloat16) if v_dt == "BF16" else v_buf
+                ik_arr = ik_buf.view(mx.bfloat16) if ik_dt == "BF16" else ik_buf
+                ip_arr = ip_buf.view(mx.bfloat16) if ip_dt == "BF16" else ip_buf
+                cache = QSAKVCacheCls()
+                cache.keys = k_arr
+                cache.values = v_arr
+                cache.offset = valid_token_count
+                cache.geometric_growth = not kv_presized
+                cache._geometric_capacity_managed = False
+                cache._restore_indexer_state(ik_arr, ip_arr)
+                cache._index_offset = valid_token_count
+                cache._index_capacity_managed = idx_presized
+                reconstructed_caches.append(cache)
+            elif buf_info[0] == "kv":
+                _, k_buf, v_buf, _kv_cap, spec = buf_info
+                k_dt, v_dt = spec["dts"]
+                k_arr = k_buf.view(mx.bfloat16) if k_dt == "BF16" else k_buf
+                v_arr = v_buf.view(mx.bfloat16) if v_dt == "BF16" else v_buf
+                cache = KVCacheCls()
+                cache.keys = k_arr
+                cache.values = v_arr
+                cache.offset = valid_token_count
+                reconstructed_caches.append(cache)
+
+        return reconstructed_caches
+
     def reconstruct_cache(
         self,
         block_table: BlockTable,
         promote_to_hot_cache: bool = True,
+        *,
+        reserve_tokens: int = 0,
     ) -> list[Any] | None:
         """
         Reconstruct cache objects from paged SSD-stored block data.
@@ -3519,6 +4391,22 @@ class BlockAwarePrefixCache(CacheManager):
                 )
                 if callable(warm_fn) and (len(warm_hashes) >= 2 or extra_warm_paths):
                     warm_fn(warm_hashes, extra_paths=extra_warm_paths)
+
+            if (
+                supports_fast_ssd
+                and not bound_transient
+                and layer_cache_types
+                and block_table.block_ids
+            ):
+                fast_result = self._try_fast_direct_scatter_reconstruct(
+                    block_table,
+                    layer_cache_types,
+                    split_gdn_expected=split_gdn_expected,
+                    promote_to_hot_cache=promote_to_hot_cache,
+                    reserve_tokens=reserve_tokens,
+                )
+                if fast_result is not _DIRECT_SCATTER_FALLBACK:
+                    return fast_result
 
             for idx, block_id in enumerate(block_table.block_ids):
                 block = self.paged_cache.allocated_blocks.get(block_id)
@@ -3778,159 +4666,14 @@ class BlockAwarePrefixCache(CacheManager):
                 # successful restore before looking for a new endpoint so an
                 # admin poll cannot attribute an old endpoint to a miss.
                 self._last_gdn_restore = None
-                signature_builder = getattr(
-                    self.paged_ssd_cache, "gdn_cache_signature_for", None
+                resolved_gdn = self._resolve_split_gdn_sidecar(
+                    block_table.block_ids,
+                    layer_cache_types,
+                    promote_to_hot_cache=promote_to_hot_cache,
                 )
-                if not callable(signature_builder):
-                    signature_builder = getattr(
-                        self.paged_ssd_cache, "cache_signature_for", None
-                    )
-                sidecar_lookup_getter = getattr(
-                    self.paged_ssd_cache,
-                    "get_gdn_checkpoint_file_with_diagnostic",
-                    None,
-                )
-                sidecar_getter = getattr(
-                    self.paged_ssd_cache, "get_gdn_checkpoint_file", None
-                )
-                if not callable(signature_builder) or (
-                    not callable(sidecar_lookup_getter) and not callable(sidecar_getter)
-                ):
-                    logger.warning(
-                        "Split GDN cache enabled but sidecar manager API is unavailable"
-                    )
+                if resolved_gdn is None:
                     return None
-
-                cache_signature = signature_builder(
-                    model_name=self.paged_cache.model_name,
-                    num_layers=len(layer_cache_types or []),
-                    block_size=self.block_size,
-                    layer_cache_types=layer_cache_types,
-                )
-                chosen_idx = None
-                chosen_payloads = None
-                chosen_diagnostic = None
-                for idx in range(len(block_table.block_ids) - 1, -1, -1):
-                    block = self.paged_cache.allocated_blocks.get(
-                        block_table.block_ids[idx]
-                    )
-                    if block is None or block.block_hash is None:
-                        continue
-                    # A corrupt reduced sidecar is forgotten and the same
-                    # endpoint is retried once, allowing its legacy FP32
-                    # candidate to be selected before walking back a block.
-                    for _attempt in range(2):
-                        lookup_diagnostic = None
-                        if callable(sidecar_lookup_getter):
-                            lookup = sidecar_lookup_getter(
-                                block.block_hash, cache_signature
-                            )
-                            checkpoint_path = (
-                                getattr(lookup, "file_path", None)
-                                if lookup is not None
-                                else None
-                            )
-                            if checkpoint_path is not None:
-                                lookup_diagnostic = {
-                                    "requested_state_dtype": getattr(
-                                        lookup, "requested_state_dtype", None
-                                    ),
-                                    "effective_state_codec": getattr(
-                                        lookup, "effective_state_codec", None
-                                    ),
-                                    "used_legacy_fp32_fallback": getattr(
-                                        lookup,
-                                        "used_legacy_fp32_fallback",
-                                        None,
-                                    ),
-                                }
-                        else:
-                            checkpoint_path = sidecar_getter(
-                                block.block_hash, cache_signature
-                            )
-                        if checkpoint_path is None:
-                            break
-                        if self._gdn_checkpoint_loader is None:
-                            logger.warning(
-                                "Split GDN cache enabled without checkpoint loader"
-                            )
-                            return None
-                        load_started = time.perf_counter()
-                        dequantizations_before = self._gdn_dequantization_count()
-                        snapshot = self._gdn_checkpoint_loader(checkpoint_path)
-                        dequantizations_after = self._gdn_dequantization_count()
-                        load_latency_ms = (time.perf_counter() - load_started) * 1000.0
-                        if snapshot is None:
-                            forgetter = getattr(
-                                self.paged_ssd_cache,
-                                "forget_gdn_checkpoint",
-                                None,
-                            )
-                            if callable(forgetter):
-                                forgetter(block.block_hash, cache_signature)
-                            continue
-                        candidate_payloads = self._validated_gdn_snapshot_layers(
-                            snapshot, layer_cache_types
-                        )
-                        if candidate_payloads is None:
-                            logger.warning(
-                                "Ignoring structurally invalid recurrent checkpoint "
-                                "for block %s",
-                                block.block_id,
-                            )
-                            forgetter = getattr(
-                                self.paged_ssd_cache,
-                                "forget_gdn_checkpoint",
-                                None,
-                            )
-                            if callable(forgetter):
-                                forgetter(block.block_hash, cache_signature)
-                            continue
-                        chosen_idx = idx
-                        chosen_payloads = candidate_payloads
-                        chosen_endpoint_tokens = sum(
-                            self.paged_cache.allocated_blocks[bid].token_count
-                            for bid in block_table.block_ids[: idx + 1]
-                            if bid in self.paged_cache.allocated_blocks
-                        )
-                        source_hash = block.block_hash
-                        chosen_diagnostic = {
-                            "chosen_endpoint_tokens": chosen_endpoint_tokens,
-                            "checkpoint_load_latency_ms": round(load_latency_ms, 3),
-                            "walkback_blocks": len(all_block_data) - idx - 1,
-                            "source_block_hash": (
-                                source_hash.hex()[:16]
-                                if isinstance(source_hash, (bytes, bytearray))
-                                else str(source_hash)[:16]
-                            ),
-                            "requested_state_dtype": (lookup_diagnostic or {}).get(
-                                "requested_state_dtype"
-                            ),
-                            "effective_state_codec": (lookup_diagnostic or {}).get(
-                                "effective_state_codec"
-                            ),
-                            "used_legacy_fp32_fallback": (lookup_diagnostic or {}).get(
-                                "used_legacy_fp32_fallback"
-                            ),
-                            "dequantized_state_count": (
-                                max(
-                                    0,
-                                    dequantizations_after - dequantizations_before,
-                                )
-                                if dequantizations_before is not None
-                                and dequantizations_after is not None
-                                else None
-                            ),
-                        }
-                        break
-                    if chosen_idx is not None:
-                        break
-
-                if chosen_idx is None or chosen_payloads is None:
-                    logger.info(
-                        "Split GDN restore found no compatible recurrent checkpoint"
-                    )
-                    return None
+                chosen_idx, chosen_payloads, chosen_diagnostic = resolved_gdn
 
                 if chosen_idx + 1 < len(all_block_data):
                     self._gdn_checkpoint_walkbacks += (
