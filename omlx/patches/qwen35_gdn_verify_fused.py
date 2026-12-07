@@ -788,6 +788,9 @@ def record_deferred_states(cache, index, start, final, length, resolve):
 def _commit_deferred(cache, index, record, lengths):
     _, start, final, length, resolve = record
     if len(set(lengths)) != 1:
+        if getattr(resolve, "_accepts_batched_lengths", False):
+            cache[index] = resolve(lengths)
+            return
         raise ValueError("Deferred recurrent states commit one shared length.")
     keep = lengths[0]
     if keep == 0:

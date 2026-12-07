@@ -90,10 +90,19 @@ _QWEN4_VERIFY_PENDING_REPLAY = True
 _QWEN4_VERIFY_STEP_KERNELS: dict = {}
 _QWEN4_STATE_REPLAY_KERNEL = None
 _QWEN4_VERIFY_STEP_REPLAY_KERNELS: dict = {}
+_QWEN4_CHUNKED_VERIFY_KERNELS: dict = {}
+_QWEN4_CHUNKED_STATE_REPLAY_KERNEL = None
 _QWEN4_VERIFY_ENGAGED_LOGGED = False
 # The fused verify's norm-gate stage runs step t on simdgroup t of its
 # head_v_dim // 8 = 16 simdgroups, so a window holds at most 16 rows.
 _QWEN4_VERIFY_MAX_ROWS = 16
+# Single-launch chunked verify step (B>=1, S=1..64) for armed non-row-exact
+# verify & batched ContextCopy/micro-tree verify (optionally fusing StageA).
+_QWEN4_CHUNKED_VERIFY_MAX_STEPS = 64
+# Minimum total rows (B * S) to use zero-spill uint4 32x32x32 INT8 NAX on
+# Qwen4 GDN stacked in_proj and fused-StageA out_proj (both gs=64 & gs=128).
+_GDN_IN_A8_MIN_ROWS = 96
+_GDN_OUT_A8_MIN_ROWS = 64
 # The widest block the fused, replay, and deferred-state verify commits record.
 _VERIFY_PREWORK_MAX_ROWS = 1024
 _VERIFY_REJECT_DIAG = 0
@@ -1997,6 +2006,568 @@ def qwen4_verify_step_replay_fused(
     return conv_out, window, None, state_out, out
 
 
+# Single-launch chunked Qwen4 GDN verify step for B >= 1, S >= 1 (typically
+# S = 17..64 for B = 1 and S = 2..64 for B >= 2 batched/tree verify).
+# Streams in 16-step chunks inside 16 KB threadgroup memory with 100% coalesced
+# norm_gate and optional fused GS64 StageA output straight for GDN out_proj.
+_QWEN4_CHUNKED_VERIFY_SOURCE = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint batch_row = threadgroup_position_in_grid.z / uint(HV);
+    const uint hv = threadgroup_position_in_grid.z % uint(HV);
+    const uint hk = hv / uint(HV / HK);
+    const uint S_STEPS = uint(proj_shape[1]);
+    const uint B_SZ = uint(proj_shape[0]);
+    const uint M_TOT = B_SZ * S_STEPS;
+    constexpr uint simdgroups = uint(DV) / 8;
+    constexpr uint z_off = uint(C);
+    constexpr uint b_off = z_off + uint(HV) * uint(DV);
+    constexpr uint a_off = b_off + uint(HV);
+    constexpr uint P = a_off + uint(HV);
+
+    const device T* proj_b = proj + size_t(batch_row) * size_t(S_STEPS) * size_t(P);
+    const device T* conv_in_b = conv_state + size_t(batch_row) * 3u * size_t(C);
+    device T* conv_out_b = conv_out + size_t(batch_row) * 3u * size_t(C);
+    const device float* state_in_b = state_in + size_t(batch_row) * size_t(HV) * size_t(DV) * size_t(DK);
+    device float* state_out_b = state_out + size_t(batch_row) * size_t(HV) * size_t(DV) * size_t(DK);
+
+    threadgroup T tq[16 * DK];
+    threadgroup T tk[16 * DK];
+    threadgroup T tv[16 * DV];
+    threadgroup T ty[16 * DV];
+    threadgroup float tg_g[16];
+    threadgroup T tg_beta[16];
+
+    constexpr int lanes_per_row = 4;
+    constexpr int rows_per_simdgroup = 32 / lanes_per_row;
+    constexpr int values_per_lane = DK / lanes_per_row;
+    constexpr int partials_per_lane = values_per_lane / 4;
+    const int lane_in_row = int(lane) & (lanes_per_row - 1);
+    const int dv_idx = int(sg) * rows_per_simdgroup + int(lane) / lanes_per_row;
+    const int state_offset = (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
+
+    float state[values_per_lane];
+    for (int i = 0; i < values_per_lane; ++i) {
+        state[i] = state_in_b[state_offset + i];
+    }
+
+    if (sg < 3u) {
+        const bool is_q = (sg == 0u);
+        const bool is_k = (sg == 1u);
+        const uint head = (is_q || is_k) ? hk : hv;
+        const bool write_conv = !(is_q || is_k) || (hv % uint(HV / HK)) == 0u;
+        if (write_conv) {
+            const uint channel_base = is_q ? head * uint(DK)
+                               : (is_k ? uint(HK) * uint(DK) + head * uint(DK)
+                                       : 2u * uint(HK) * uint(DK) + head * uint(DV));
+            for (uint row = 0u; row < 3u; ++row) {
+                const uint src = S_STEPS + row;
+                for (uint i = 0u; i < 4u; ++i) {
+                    const uint channel = channel_base + lane * 4u + i;
+                    conv_out_b[row * uint(C) + channel] = (src < 3u)
+                        ? conv_in_b[src * uint(C) + channel]
+                        : proj_b[(src - 3u) * P + channel];
+                }
+            }
+        }
+    }
+
+    for (uint base_t = 0u; base_t < S_STEPS; base_t += 16u) {
+        const uint chunk = min(16u, S_STEPS - base_t);
+
+        for (uint task = sg; task < 3u * chunk; task += simdgroups) {
+            const uint lt = task / 3u;
+            const uint t = base_t + lt;
+            const bool is_q = (task % 3u) == 0u;
+            const bool is_k = (task % 3u) == 1u;
+            const uint head = (is_q || is_k) ? hk : hv;
+            const uint channel_base = is_q ? head * uint(DK)
+                               : (is_k ? uint(HK) * uint(DK) + head * uint(DK)
+                                       : 2u * uint(HK) * uint(DK) + head * uint(DV));
+            T activated[4];
+            T l2acc = T(0);
+            for (uint i = 0u; i < 4u; ++i) {
+                uint channel = channel_base + lane * 4u + i;
+                float acc = 0.0f;
+                for (uint tap = 0u; tap < 3u; ++tap) {
+                    const uint src = t + tap;
+                    const T xv = (src < 3u) ? conv_in_b[src * uint(C) + channel]
+                                            : proj_b[(src - 3u) * P + channel];
+                    acc += float(xv) * float(conv_w[channel * 4u + tap]);
+                }
+                const T x_t = proj_b[t * P + channel];
+                acc += float(x_t) * float(conv_w[channel * 4u + 3u]);
+                const T conv = T(acc);
+                const auto sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(float(conv))));
+                const T act = conv * T((conv < T(0)) ? sy : 1.0f - sy);
+                activated[i] = act;
+                const T sqv = T(float(act) * float(act));
+                l2acc = T(float(l2acc) + float(sqv));
+            }
+            if (is_q || is_k) {
+                float tv_sum = omlx_l2_row_sum(l2acc);
+                const T eps_l2 = T(float(T(tv_sum)) + float(T(1e-6f)));
+                const T inv = T(metal::precise::rsqrt(float(eps_l2)));
+                for (uint i = 0u; i < 4u; ++i) {
+                    const T l2 = T(float(activated[i]) * float(inv));
+                    if (is_q) tq[lt * DK + lane * 4u + i] = T(float(l2) * float(q_scale));
+                    else tk[lt * DK + lane * 4u + i] = l2;
+                }
+            } else {
+                for (uint i = 0u; i < 4u; ++i) tv[lt * DV + lane * 4u + i] = activated[i];
+            }
+        }
+        if (sg == simdgroups - 1u && lane < chunk) {
+            const uint lt = lane;
+            const uint t = base_t + lt;
+            const T bv = proj_b[t * P + b_off + hv];
+            const auto by = 1.0f / (1.0f + metal::precise::exp(metal::abs(float(bv))));
+            tg_beta[lt] = T((bv < T(0)) ? by : 1.0f - by);
+
+            const T apd = T(float(proj_b[t * P + a_off + hv]) + float(dt_bias[hv]));
+            const T sp = omlx_softplus(apd);
+            float ea = metal::precise::exp(float(A_log[hv]));
+            tg_g[lt] = metal::precise::exp(-(ea * float(sp)));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint lt = 0u; lt < chunk; ++lt) {
+            float gt = tg_g[lt];
+            const threadgroup T* q_ = tq + lt * DK + lane_in_row * values_per_lane;
+            const threadgroup T* k_ = tk + lt * DK + lane_in_row * values_per_lane;
+            float part[partials_per_lane];
+            for (int pb = 0; pb < partials_per_lane; ++pb) {
+                float acc = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    int e = pb * 4 + i;
+                    state[e] = state[e] * gt;
+                    acc += state[e] * static_cast<float>(k_[e]);
+                }
+                part[pb] = acc;
+            }
+            float kv_mem = ((part[0] + part[1]) + (part[2] + part[3]))
+                         + ((part[4] + part[5]) + (part[6] + part[7]));
+            kv_mem += simd_shuffle_xor(kv_mem, 1);
+            kv_mem += simd_shuffle_xor(kv_mem, 2);
+
+            float delta = (static_cast<float>(tv[lt * DV + dv_idx]) - kv_mem)
+                        * static_cast<float>(tg_beta[lt]);
+
+            for (int pb = 0; pb < partials_per_lane; ++pb) {
+                float acc = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    int e = pb * 4 + i;
+                    state[e] = state[e] + static_cast<float>(k_[e]) * delta;
+                    acc += state[e] * static_cast<float>(q_[e]);
+                }
+                part[pb] = acc;
+            }
+            float row_out = ((part[0] + part[1]) + (part[2] + part[3]))
+                          + ((part[4] + part[5]) + (part[6] + part[7]));
+            row_out += simd_shuffle_xor(row_out, 1);
+            row_out += simd_shuffle_xor(row_out, 2);
+            if (lane_in_row == 0) {
+                ty[lt * DV + dv_idx] = static_cast<T>(row_out);
+            }
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        if (sg < chunk) {
+            const uint lt = sg;
+            const uint t = base_t + lt;
+            const uint m_row = batch_row * S_STEPS + t;
+            const size_t z_head = size_t(t) * size_t(P) + size_t(z_off) + size_t(hv) * size_t(DV);
+            const uint c0 = lane;
+            const uint c1 = lane + 32u;
+            const uint c2 = lane + 64u;
+            const uint c3 = lane + 96u;
+            const float x0 = float(ty[lt * DV + c0]);
+            const float x1 = float(ty[lt * DV + c1]);
+            const float x2 = float(ty[lt * DV + c2]);
+            const float x3 = float(ty[lt * DV + c3]);
+            float sumsq = simd_sum(x0 * x0 + x1 * x1 + x2 * x2 + x3 * x3);
+            const float inv = metal::precise::rsqrt(sumsq / float(DV) + float(eps));
+
+            const float z0 = float(proj_b[z_head + c0]);
+            const float z1 = float(proj_b[z_head + c1]);
+            const float z2 = float(proj_b[z_head + c2]);
+            const float z3 = float(proj_b[z_head + c3]);
+            const float sy0 = 1.0f / (1.0f + metal::precise::exp(metal::abs(z0)));
+            const float sy1 = 1.0f / (1.0f + metal::precise::exp(metal::abs(z1)));
+            const float sy2 = 1.0f / (1.0f + metal::precise::exp(metal::abs(z2)));
+            const float sy3 = 1.0f / (1.0f + metal::precise::exp(metal::abs(z3)));
+            const float s0 = z0 < 0.0f ? sy0 : 1.0f - sy0;
+            const float s1 = z1 < 0.0f ? sy1 : 1.0f - sy1;
+            const float s2 = z2 < 0.0f ? sy2 : 1.0f - sy2;
+            const float s3 = z3 < 0.0f ? sy3 : 1.0f - sy3;
+
+            const T g0 = T(float(norm_w[c0] * T(x0 * inv)) * s0);
+            const T g1 = T(float(norm_w[c1] * T(x1 * inv)) * s1);
+            const T g2 = T(float(norm_w[c2] * T(x2 * inv)) * s2);
+            const T g3 = T(float(norm_w[c3] * T(x3 * inv)) * s3);
+
+__EMIT_OUT__
+        }
+        if (base_t + 16u < S_STEPS) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (int i = 0; i < values_per_lane; ++i) {
+        state_out_b[state_offset + i] = state[i];
+    }
+"""
+
+_QWEN4_CHUNKED_EMIT_BF16 = r"""
+            const size_t obase = (size_t(m_row) * size_t(HV) + size_t(hv)) * size_t(DV);
+            out[obase + c0] = g0;
+            out[obase + c1] = g1;
+            out[obase + c2] = g2;
+            out[obase + c3] = g3;
+"""
+
+_QWEN4_CHUNKED_EMIT_A8_64 = r"""
+            const size_t obase = (size_t(m_row) * size_t(HV) + size_t(hv)) * size_t(DV);
+            const float fg0 = float(g0), fg1 = float(g1);
+            const float fg2 = float(g2), fg3 = float(g3);
+            {
+                float amax = simd_max(metal::max(metal::abs(fg0), metal::abs(fg1)));
+                const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                const int q0 = int(metal::clamp(metal::rint(fg0 * inv_s), -127.0f, 127.0f));
+                const int q1 = int(metal::clamp(metal::rint(fg1 * inv_s), -127.0f, 127.0f));
+                out_qa[obase + c0] = int8_t(q0);
+                out_qa[obase + c1] = int8_t(q1);
+                const int gsum = simd_sum(q0 + q1);
+                if (lane == 0u) {
+                    const size_t idx = size_t(hv * 2u) * size_t(M_TOT) + size_t(m_row);
+                    out_sa[idx] = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+                    out_ra[idx] = short(gsum);
+                }
+            }
+            {
+                float amax = simd_max(metal::max(metal::abs(fg2), metal::abs(fg3)));
+                const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+                const int q2 = int(metal::clamp(metal::rint(fg2 * inv_s), -127.0f, 127.0f));
+                const int q3 = int(metal::clamp(metal::rint(fg3 * inv_s), -127.0f, 127.0f));
+                out_qa[obase + c2] = int8_t(q2);
+                out_qa[obase + c3] = int8_t(q3);
+                const int gsum = simd_sum(q2 + q3);
+                if (lane == 0u) {
+                    const size_t idx = size_t(hv * 2u + 1u) * size_t(M_TOT) + size_t(m_row);
+                    out_sa[idx] = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+                    out_ra[idx] = short(gsum);
+                }
+            }
+"""
+
+_QWEN4_CHUNKED_EMIT_A8_128 = r"""
+            const size_t obase = (size_t(m_row) * size_t(HV) + size_t(hv)) * size_t(DV);
+            const float fg0 = float(g0), fg1 = float(g1);
+            const float fg2 = float(g2), fg3 = float(g3);
+            float amax = simd_max(metal::max(
+                metal::max(metal::abs(fg0), metal::abs(fg1)),
+                metal::max(metal::abs(fg2), metal::abs(fg3))));
+            const float inv_s = amax > 0.0f ? (127.0f / amax) : 0.0f;
+            const int q0 = int(metal::clamp(metal::rint(fg0 * inv_s), -127.0f, 127.0f));
+            const int q1 = int(metal::clamp(metal::rint(fg1 * inv_s), -127.0f, 127.0f));
+            const int q2 = int(metal::clamp(metal::rint(fg2 * inv_s), -127.0f, 127.0f));
+            const int q3 = int(metal::clamp(metal::rint(fg3 * inv_s), -127.0f, 127.0f));
+            out_qa[obase + c0] = int8_t(q0);
+            out_qa[obase + c1] = int8_t(q1);
+            out_qa[obase + c2] = int8_t(q2);
+            out_qa[obase + c3] = int8_t(q3);
+            const int gsum = simd_sum(q0 + q1 + q2 + q3);
+            if (lane == 0u) {
+                const size_t idx = size_t(hv) * size_t(M_TOT) + size_t(m_row);
+                out_sa[idx] = amax > 0.0f ? (amax / 127.0f) : 0.0f;
+                out_ra[idx] = short(gsum);
+            }
+"""
+
+_QWEN4_CHUNKED_STATE_REPLAY_SOURCE = r"""
+    const uint lane = thread_index_in_simdgroup;
+    const uint sg = simdgroup_index_in_threadgroup;
+    const uint batch_row = threadgroup_position_in_grid.z / uint(HV);
+    const uint hv = threadgroup_position_in_grid.z % uint(HV);
+    const uint hk = hv / uint(HV / HK);
+    const uint S_STEPS = uint(proj_shape[1]);
+    const uint K_STEPS = uint(keep_lens[batch_row]);
+    constexpr uint simdgroups = uint(DV) / 8;
+    constexpr uint z_off = uint(C);
+    constexpr uint b_off = z_off + uint(HV) * uint(DV);
+    constexpr uint a_off = b_off + uint(HV);
+    constexpr uint P = a_off + uint(HV);
+
+    const device T* proj_b = proj + size_t(batch_row) * size_t(S_STEPS) * size_t(P);
+    const device T* conv_in_b = conv_state + size_t(batch_row) * 3u * size_t(C);
+    const device float* state_in_b = state_in + size_t(batch_row) * size_t(HV) * size_t(DV) * size_t(DK);
+    device float* state_out_b = state_out + size_t(batch_row) * size_t(HV) * size_t(DV) * size_t(DK);
+
+    constexpr int lanes_per_row = 4;
+    constexpr int rows_per_simdgroup = 32 / lanes_per_row;
+    constexpr int values_per_lane = DK / lanes_per_row;
+    constexpr int partials_per_lane = values_per_lane / 4;
+    const int lane_in_row = int(lane) & (lanes_per_row - 1);
+    const int dv_idx = int(sg) * rows_per_simdgroup + int(lane) / lanes_per_row;
+    const int state_offset = (int(hv) * DV + dv_idx) * DK + lane_in_row * values_per_lane;
+
+    float state[values_per_lane];
+    for (int i = 0; i < values_per_lane; ++i) {
+        state[i] = state_in_b[state_offset + i];
+    }
+
+    threadgroup T tk[16 * DK];
+    threadgroup T tv[16 * DV];
+    threadgroup float tg_g[16];
+    threadgroup T tg_beta[16];
+
+    for (uint base_t = 0u; base_t < K_STEPS; base_t += 16u) {
+        const uint chunk = min(16u, K_STEPS - base_t);
+        for (uint task = sg; task < 2u * chunk; task += simdgroups) {
+            const uint lt = task >> 1;
+            const uint t = base_t + lt;
+            const bool is_k = (task & 1u) == 0u;
+            const uint head = is_k ? hk : hv;
+            const uint channel_base = is_k
+                ? uint(HK) * uint(DK) + head * uint(DK)
+                : 2u * uint(HK) * uint(DK) + head * uint(DV);
+            T activated[4];
+            T l2acc = T(0);
+            for (uint i = 0u; i < 4u; ++i) {
+                uint channel = channel_base + lane * 4u + i;
+                float acc = 0.0f;
+                for (uint tap = 0u; tap < 3u; ++tap) {
+                    const uint src = t + tap;
+                    const T xv = (src < 3u) ? conv_in_b[src * uint(C) + channel]
+                                            : proj_b[(src - 3u) * P + channel];
+                    acc += float(xv) * float(conv_w[channel * 4u + tap]);
+                }
+                const T x_t = proj_b[t * P + channel];
+                acc += float(x_t) * float(conv_w[channel * 4u + 3u]);
+                const T conv = T(acc);
+                const auto sy = 1.0f / (1.0f + metal::precise::exp(metal::abs(float(conv))));
+                const T act = conv * T((conv < T(0)) ? sy : 1.0f - sy);
+                activated[i] = act;
+                if (is_k) {
+                    const T sqv = T(float(act) * float(act));
+                    l2acc = T(float(l2acc) + float(sqv));
+                }
+            }
+            if (is_k) {
+                float tv_sum = omlx_l2_row_sum(l2acc);
+                const T eps_l2 = T(float(T(tv_sum)) + float(T(1e-6f)));
+                const T inv = T(metal::precise::rsqrt(float(eps_l2)));
+                for (uint i = 0u; i < 4u; ++i) {
+                    tk[lt * DK + lane * 4u + i] = T(float(activated[i]) * float(inv));
+                }
+            } else {
+                for (uint i = 0u; i < 4u; ++i) {
+                    tv[lt * DV + lane * 4u + i] = activated[i];
+                }
+            }
+        }
+        if (sg == simdgroups - 1u && lane < chunk) {
+            const uint lt = lane;
+            const uint t = base_t + lt;
+            const T bv = proj_b[t * P + b_off + hv];
+            const auto by = 1.0f / (1.0f + metal::precise::exp(metal::abs(float(bv))));
+            tg_beta[lt] = T((bv < T(0)) ? by : 1.0f - by);
+
+            const T apd = T(float(proj_b[t * P + a_off + hv]) + float(dt_bias[hv]));
+            const T sp = omlx_softplus(apd);
+            float ea = metal::precise::exp(float(A_log[hv]));
+            tg_g[lt] = metal::precise::exp(-(ea * float(sp)));
+        }
+        threadgroup_barrier(mem_flags::mem_threadgroup);
+
+        for (uint lt = 0u; lt < chunk; ++lt) {
+            float gt = tg_g[lt];
+            const threadgroup T* k_ = tk + lt * DK + lane_in_row * values_per_lane;
+            float part[partials_per_lane];
+            for (int pb = 0; pb < partials_per_lane; ++pb) {
+                float acc = 0.0f;
+                for (int i = 0; i < 4; ++i) {
+                    int e = pb * 4 + i;
+                    state[e] = state[e] * gt;
+                    acc += state[e] * static_cast<float>(k_[e]);
+                }
+                part[pb] = acc;
+            }
+            float kv_mem = ((part[0] + part[1]) + (part[2] + part[3]))
+                         + ((part[4] + part[5]) + (part[6] + part[7]));
+            kv_mem += simd_shuffle_xor(kv_mem, 1);
+            kv_mem += simd_shuffle_xor(kv_mem, 2);
+
+            float delta = (static_cast<float>(tv[lt * DV + dv_idx]) - kv_mem)
+                        * static_cast<float>(tg_beta[lt]);
+
+            for (int pb = 0; pb < partials_per_lane; ++pb) {
+                for (int i = 0; i < 4; ++i) {
+                    int e = pb * 4 + i;
+                    state[e] = state[e] + static_cast<float>(k_[e]) * delta;
+                }
+            }
+        }
+        if (base_t + 16u < K_STEPS) {
+            threadgroup_barrier(mem_flags::mem_threadgroup);
+        }
+    }
+
+    for (int i = 0; i < values_per_lane; ++i) {
+        state_out_b[state_offset + i] = state[i];
+    }
+"""
+
+
+def _qwen4_chunked_verify_kernel(emit_a8: bool, act_group_size: int = 64):
+    key = (bool(emit_a8), int(act_group_size) if emit_a8 else 0)
+    kernel = _QWEN4_CHUNKED_VERIFY_KERNELS.get(key)
+    if kernel is None:
+        if emit_a8:
+            emit_src = (
+                _QWEN4_CHUNKED_EMIT_A8_128
+                if int(act_group_size) == 128
+                else _QWEN4_CHUNKED_EMIT_A8_64
+            )
+            suffix = f"_a8_gs{int(act_group_size)}"
+        else:
+            emit_src = _QWEN4_CHUNKED_EMIT_BF16
+            suffix = ""
+        kernel = _QWEN4_CHUNKED_VERIFY_KERNELS[key] = mx.fast.metal_kernel(
+            name="omlx_qwen4_gdn_chunked_verify" + suffix,
+            input_names=[
+                "proj",
+                "conv_state",
+                "conv_w",
+                "q_scale",
+                "A_log",
+                "dt_bias",
+                "state_in",
+                "norm_w",
+                "eps",
+            ],
+            output_names=["conv_out", "state_out"]
+            + (["out_qa", "out_sa", "out_ra"] if emit_a8 else ["out"]),
+            header=_QWEN4_DECODE_HEADER,
+            source=_QWEN4_CHUNKED_VERIFY_SOURCE.replace("__EMIT_OUT__", emit_src),
+            ensure_row_contiguous=True,
+        )
+    return kernel
+
+
+def _qwen4_chunked_state_replay_kernel():
+    global _QWEN4_CHUNKED_STATE_REPLAY_KERNEL
+    if _QWEN4_CHUNKED_STATE_REPLAY_KERNEL is None:
+        _QWEN4_CHUNKED_STATE_REPLAY_KERNEL = mx.fast.metal_kernel(
+            name="omlx_qwen4_gdn_chunked_state_replay",
+            input_names=[
+                "proj",
+                "conv_state",
+                "conv_w",
+                "A_log",
+                "dt_bias",
+                "state_in",
+                "keep_lens",
+            ],
+            output_names=["state_out"],
+            header=_QWEN4_DECODE_HEADER,
+            source=_QWEN4_CHUNKED_STATE_REPLAY_SOURCE,
+            ensure_row_contiguous=True,
+        )
+    return _QWEN4_CHUNKED_STATE_REPLAY_KERNEL
+
+
+def qwen4_verify_step_chunked(
+    proj,
+    conv_state,
+    conv_w,
+    q_scale,
+    A_log,
+    dt_bias,
+    state,
+    norm_w,
+    eps,
+    hk,
+    hv,
+    dk,
+    dv,
+    *,
+    emit_a8: bool = False,
+    act_group_size: int = 64,
+):
+    """Single-launch chunked Qwen4 GDN verify step for B >= 1, S >= 1.
+
+    When ``emit_a8=True``, fuses GS64/GS128 activation quantization directly into
+    the norm_gate epilogue and returns ``(conv_out, state_out, (out_qa, out_sa, out_ra))``.
+    Otherwise returns ``(conv_out, state_out, out)``.
+    """
+    batch, steps = int(proj.shape[0]), int(proj.shape[1])
+    rows = dv // 8
+    c_dim = int(conv_state.shape[-1])
+    m_tot = batch * steps
+    act_gs = int(act_group_size)
+    if emit_a8:
+        groups = (hv * dv) // act_gs
+        out_shapes = [
+            (batch, 3, c_dim),
+            state.shape,
+            (m_tot, hv * dv),
+            (groups, m_tot),
+            (groups, m_tot),
+        ]
+        out_dtypes = [proj.dtype, state.dtype, mx.int8, mx.float32, mx.int16]
+    else:
+        out_shapes = [(batch, 3, c_dim), state.shape, (batch, steps, hv * dv)]
+        out_dtypes = [proj.dtype, state.dtype, proj.dtype]
+    outputs = _qwen4_chunked_verify_kernel(emit_a8, act_gs)(
+        inputs=[proj, conv_state, conv_w, q_scale, A_log, dt_bias, state, norm_w, eps],
+        template=[
+            ("T", proj.dtype),
+            ("HK", hk),
+            ("HV", hv),
+            ("DK", dk),
+            ("DV", dv),
+            ("C", c_dim),
+        ],
+        grid=(32, rows, batch * hv),
+        threadgroup=(32, rows, 1),
+        output_shapes=out_shapes,
+        output_dtypes=out_dtypes,
+    )
+    if emit_a8:
+        return outputs[0], outputs[1], (outputs[2], outputs[3], outputs[4])
+    return outputs[0], outputs[1], outputs[2]
+
+
+def qwen4_state_replay_chunked(
+    proj, conv_state, conv_w, A_log, dt_bias, state, keep_lens, hk, hv, dk, dv
+):
+    """Advance ``state`` ([B, HV, DV, DK]) by per-row ``keep_lens`` (1..S) in one launch."""
+    batch = int(proj.shape[0])
+    rows = dv // 8
+    keep_arr = (
+        keep_lens
+        if isinstance(keep_lens, mx.array)
+        else mx.array(keep_lens, dtype=mx.int32)
+    )
+    (state_out,) = _qwen4_chunked_state_replay_kernel()(
+        inputs=[proj, conv_state, conv_w, A_log, dt_bias, state, keep_arr],
+        template=[
+            ("T", proj.dtype),
+            ("HK", hk),
+            ("HV", hv),
+            ("DK", dk),
+            ("DV", dv),
+            ("C", int(conv_state.shape[-1])),
+        ],
+        grid=(32, rows, batch * hv),
+        threadgroup=(32, rows, 1),
+        output_shapes=[state.shape],
+        output_dtypes=[state.dtype],
+    )
+    return state_out
+
+
 _ALLOWED_BITS = frozenset({2, 3, 4, 5, 6, 8})
 _ALLOWED_GROUPS = frozenset({32, 64, 128})
 
@@ -2593,18 +3164,22 @@ def _qwen4_fused_in_proj(layer, inputs):
             ).reshape(inputs.shape[0], inputs.shape[1], n)
         elif (
             bits == 8
-            and group_size == 64
+            and group_size in (64, 128)
             and mode == "affine"
-            and rows >= 96
-            and k % 64 == 0
-            and n % 64 == 0
+            and rows >= _GDN_IN_A8_MIN_ROWS
+            and k % group_size == 0
+            and n % 32 == 0
             and inputs.dtype in (mx.bfloat16, mx.float16)
-            and _oq_a8_fast() is not None
+            and is_nax_available()
         ):
-            qf = _oq_a8_fast()
-            qa, sa, ra = qf.oq_a8_stage_a_natural(inputs.reshape(rows, k), 1)
-            proj = qf.oq_a8_qmm_t(
-                qa, sa, ra, weights, scales, biases, 8, 1, 800, packed=False
+            proj = nax_skinny_qmm.q8a8_nax_32_linear(
+                inputs.reshape(rows, k),
+                weights,
+                scales,
+                biases,
+                k,
+                n,
+                group_size=group_size,
             ).reshape(inputs.shape[0], inputs.shape[1], n)
         else:
             proj = mx.quantized_matmul(
@@ -2618,6 +3193,116 @@ def _qwen4_fused_in_proj(layer, inputs):
                 mode=mode,
             )
     return proj, split_indices
+
+
+def _qwen4_out_proj_a8_ok(layer, rows: int, dtype) -> bool:
+    """Whether ``layer.out_proj`` can run on zero-spill uint4 32x32x32 INT8 NAX."""
+    out_proj = getattr(layer, "out_proj", None)
+    if not (
+        rows >= _GDN_OUT_A8_MIN_ROWS
+        and is_verify_qmm_armed()
+        and not is_row_exact_armed()
+        and dtype in (mx.bfloat16, mx.float16)
+        and isinstance(out_proj, nn.QuantizedLinear)
+        and out_proj.bits == 8
+        and out_proj.group_size in (64, 128)
+        and out_proj.mode == "affine"
+        and out_proj.biases is not None
+        and out_proj.scales.dtype == dtype
+        and out_proj.biases.dtype == dtype
+        and "bias" not in out_proj
+        and is_nax_available()
+    ):
+        return False
+    k = int(layer.num_v_heads * layer.head_v_dim)
+    n = int(out_proj.weight.shape[0])
+    return k % 64 == 0 and n % 32 == 0
+
+
+def _qwen4_verify_chunked_armed(layer, verifier, plan, inputs, cache):
+    """Single-launch chunked Qwen4 verify step for B=1 (S=17..64) and B>=2 (S=2..64).
+
+    Eliminates intermediate q/k/v/y buffers and 3 extra launches, fuses StageA
+    directly into the norm_gate epilogue when out_proj uses 32x32x32 INT8 NAX,
+    and supports uneven per-batch accept lengths during rollback.
+    """
+    (
+        in_rows,
+        _,
+        conv_w,
+        q_scale,
+        A_log,
+        dt_bias,
+        norm_w,
+        eps,
+        hk,
+        hv,
+        dk,
+        dv,
+    ) = plan
+    stacked = _qwen4_fused_in_proj(layer, inputs)
+    if stacked is None:
+        return None
+    proj = stacked[0]
+    batch, steps = int(proj.shape[0]), int(proj.shape[1])
+    rows = batch * steps
+    conv_start, start = cache[0], cache[1]
+    cache._omlx_qwen4_pending = None
+    emit_a8 = _qwen4_out_proj_a8_ok(layer, rows, proj.dtype)
+    act_gs = int(layer.out_proj.group_size) if emit_a8 else 64
+    conv_state, state, out_val = qwen4_verify_step_chunked(
+        proj,
+        conv_start,
+        conv_w,
+        q_scale,
+        A_log,
+        dt_bias,
+        start,
+        norm_w,
+        eps,
+        hk,
+        hv,
+        dk,
+        dv,
+        emit_a8=emit_a8,
+        act_group_size=act_gs,
+    )
+    conv_dim = int(conv_start.shape[-1])
+    qwen35_gdn_verify_fused.record_window(cache, 0, conv_start, proj[:, :, :conv_dim], 3)
+    cache[0] = conv_state
+
+    def _resolve_chunked(keep_arg):
+        if isinstance(keep_arg, (list, tuple)):
+            keep_list = [int(v) for v in keep_arg]
+        else:
+            keep_list = [int(keep_arg)] * batch
+        return qwen4_state_replay_chunked(
+            proj, conv_start, conv_w, A_log, dt_bias, start, keep_list, hk, hv, dk, dv
+        )
+
+    _resolve_chunked._accepts_batched_lengths = True
+    qwen35_gdn_verify_fused.record_deferred_states(
+        cache, 1, start, state, steps, _resolve_chunked
+    )
+    cache[1] = state
+    if emit_a8:
+        qa, sa, ra = out_val
+        out_proj = layer.out_proj
+        k = hv * dv
+        n = int(out_proj.weight.shape[0])
+        return nax_skinny_qmm.q8a8_nax_32(
+            qa,
+            sa,
+            ra,
+            out_proj.weight,
+            out_proj.scales,
+            out_proj.biases,
+            k,
+            n,
+            group_size=out_proj.group_size,
+            act_group_size=act_gs,
+        ).reshape(batch, steps, n)
+    return verifier._linear(layer.out_proj, out_val)
 
 
 def _qwen4_verify_armed(layer, verifier, plan, inputs, cache):
@@ -3185,6 +3870,7 @@ def apply_qwen35_gdn_prework_patch() -> bool:
         return result
 
     def verify(verifier, layer, inputs, mask, cache):
+        global _ENGAGED_LOGGED
         length = inputs.shape[1]
         # The fused prework emits either the stock Qwen3.5 RMS scaling or
         # the stock Qwen4 L2 scaling (L2 kernel variant), bit-exact to the
@@ -3238,6 +3924,41 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                     _QWEN4_VERIFY_ENGAGED_LOGGED = True
                     logger.info("[gdn-prework] Qwen4 fused verify engaged (S=%d)", length)
                 return result
+        # Single-launch chunked verify step for armed non-row-exact verify:
+        # B=1 at S=17..64 and B>=2 at S=2..16 (above S=16 for B>=2, 32*B heads
+        # already saturate gated_delta_pipelined).
+        batch = inputs.shape[0]
+        chunked_armed = (
+            l2_norm
+            and _QWEN4_VERIFY_FUSED
+            and _QWEN4_VERIFY_DEFERRED_STATES
+            and not row_exact_step
+            and is_verify_qmm_armed()
+            and mask is None
+            and cache is not None
+            and cache.is_speculating
+            and cache.lengths is None
+            and qwen35_gdn_verify_fused.deferred_states_ready(cache, 1, length)
+            and 0 not in cache._speculation["records"]
+            and (
+                (batch == 1 and _QWEN4_VERIFY_MAX_ROWS < length <= _QWEN4_CHUNKED_VERIFY_MAX_STEPS)
+                or (batch >= 2 and 2 <= length <= _QWEN4_VERIFY_MAX_ROWS)
+            )
+        )
+        if chunked_armed:
+            plan = _qwen4_verify_plan(layer)
+            if (
+                plan is not None
+                and inputs.ndim == 3
+                and inputs.dtype == plan[2].dtype
+                and _qwen4_states_ok(layer, cache, batch, plan[2].dtype)
+            ):
+                result = _qwen4_verify_chunked_armed(layer, verifier, plan, inputs, cache)
+                if result is not None:
+                    if hasattr(cache, "advance"):
+                        cache.advance(length)
+                        q35._qwen3_5_advance_lengths_info(cache, length)
+                    return result
         if cache is not None and getattr(cache, "_omlx_qwen4_pending", None) is not None:
             cache._omlx_qwen4_pending = None
         # Qwen4 one-row MTP steps take the fused prework too, so their q/k/v
@@ -3399,25 +4120,50 @@ def apply_qwen35_gdn_prework_patch() -> bool:
             )
             # Defer partial-accept replay so full accepts keep final at zero cost
             # and M>=64 runs gated_delta_pipelined without per-token state writes.
+            def _resolve_wide(keep_arg, _q=q, _k=k, _v=v, _a=a, _b=b, _l=layer, _s=start, _f=final, _len=length):
+                if isinstance(keep_arg, (list, tuple)):
+                    per_row = []
+                    for bi, kv in enumerate(keep_arg):
+                        kv = int(kv)
+                        if kv == 0:
+                            per_row.append(_s[bi : bi + 1])
+                        elif kv == _len:
+                            per_row.append(_f[bi : bi + 1])
+                        else:
+                            per_row.append(
+                                q35.gated_delta_update(
+                                    _q[bi : bi + 1, :kv],
+                                    _k[bi : bi + 1, :kv],
+                                    _v[bi : bi + 1, :kv],
+                                    _a[bi : bi + 1, :kv],
+                                    _b[bi : bi + 1, :kv],
+                                    _l.A_log,
+                                    _l.dt_bias,
+                                    state=_s[bi : bi + 1],
+                                    use_kernel=not _l.training,
+                                )[1]
+                            )
+                    return mx.concatenate(per_row, axis=0)
+                return q35.gated_delta_update(
+                    _q[:, :keep_arg],
+                    _k[:, :keep_arg],
+                    _v[:, :keep_arg],
+                    _a[:, :keep_arg],
+                    _b[:, :keep_arg],
+                    _l.A_log,
+                    _l.dt_bias,
+                    state=_s,
+                    use_kernel=not _l.training,
+                )[1]
+
+            _resolve_wide._accepts_batched_lengths = True
             qwen35_gdn_verify_fused.record_deferred_states(
                 cache,
                 1,
                 start,
                 final,
                 length,
-                lambda keep, _q=q, _k=k, _v=v, _a=a, _b=b, _l=layer, _s=start: (
-                    q35.gated_delta_update(
-                        _q[:, :keep],
-                        _k[:, :keep],
-                        _v[:, :keep],
-                        _a[:, :keep],
-                        _b[:, :keep],
-                        _l.A_log,
-                        _l.dt_bias,
-                        state=_s,
-                        use_kernel=not _l.training,
-                    )[1]
-                ),
+                _resolve_wide,
             )
             cache[1] = final
         else:
@@ -3442,6 +4188,40 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                 and layer.head_v_dim == 128
                 and layer.norm.weight.dtype == out.dtype
             ):
+                rows_tot = inputs.shape[0] * length
+                if _qwen4_out_proj_a8_ok(layer, rows_tot, out.dtype):
+                    out_proj = layer.out_proj
+                    act_gs = int(out_proj.group_size)
+                    qa, sa, ra = nax_skinny_qmm.gdn_norm_gate_stage_a(
+                        out,
+                        z,
+                        layer.norm.weight,
+                        layer.norm.eps,
+                        layer.num_v_heads,
+                        group_size=act_gs,
+                    )
+                    k_dim = layer.num_v_heads * layer.head_v_dim
+                    n_dim = int(out_proj.weight.shape[0])
+                    result = nax_skinny_qmm.q8a8_nax_32(
+                        qa,
+                        sa,
+                        ra,
+                        out_proj.weight,
+                        out_proj.scales,
+                        out_proj.biases,
+                        k_dim,
+                        n_dim,
+                        group_size=out_proj.group_size,
+                        act_group_size=act_gs,
+                    ).reshape(inputs.shape[0], length, n_dim)
+                    if not _ENGAGED_LOGGED:
+                        _ENGAGED_LOGGED = True
+                        logger.info(
+                            "[gdn-prework] fused verify prework engaged (S=%d, l2=%s)",
+                            length,
+                            l2_norm,
+                        )
+                    return result
                 _, norm_gate = _qwen4_prefill_kernels()
                 out = norm_gate(
                     inputs=[
@@ -3467,7 +4247,6 @@ def apply_qwen35_gdn_prework_patch() -> bool:
                     out, z.reshape(inputs.shape[0], length, -1, layer.head_v_dim)
                 ).reshape(inputs.shape[0], length, -1)
         result = verifier._linear(layer.out_proj, out)
-        global _ENGAGED_LOGGED
         if not _ENGAGED_LOGGED:
             _ENGAGED_LOGGED = True
             logger.info(

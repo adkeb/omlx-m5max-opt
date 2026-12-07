@@ -1958,3 +1958,85 @@ def test_qwen4_fused_pending_partial_accept_replay_chained_and_decode(
     # Chained pending lengths: (3,8), (3+5=8,8), (8+4=12,8), (6,8 [flushed 12 since 12+6>16]), (6+3=9,1)
     assert qwen4_verify == [8]
     assert fused_replays == [(3, 8), (8, 8), (12, 8), (6, 8), (9, 1)]
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+@pytest.mark.parametrize(
+    "batch,steps,keeps",
+    [
+        (1, 32, [19]),
+        (1, 48, [0]),
+        (1, 48, [48]),
+        (1, 64, [37]),
+        (4, 16, [0, 5, 11, 16]),
+        (4, 36, [1, 16, 25, 36]),
+        (4, 80, [0, 17, 45, 80]),
+    ],
+)
+def test_qwen4_chunked_verify_step_and_batched_uneven_rollback(batch, steps, keeps):
+    """Chunked single-launch (S<=64) and wide (S>64) Qwen4 GDN verify match
+    serial decode and commit uneven per-batch accept lengths accurately."""
+    import importlib
+
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+    from omlx.patches import mlx_vlm_qwen4_exp_compat as q4_compat
+    from omlx.patches import qwen35_verify_qmm
+
+    q4_compat.apply_mlx_vlm_qwen4_exp_compat_patch()
+    q4 = importlib.import_module("mlx_vlm.models.qwen4_exp.language")
+
+    mod = _real_qwen4_decode_module(
+        ((8, 64), (8, 128), (8, 128), (8, 128)), 311 + batch + steps, mx.bfloat16, 2048, 32
+    )
+    mod.out_proj = _random_projection(32 * DV, 2048, 8, 128, mx.bfloat16)
+    mx.eval(mod.parameters())
+
+    mx.random.seed(411 + batch + steps)
+    inputs = (mx.random.normal((batch, steps, 2048)) * 0.5).astype(mx.bfloat16)
+    conv0 = (mx.random.normal((batch, 3, mod.conv_dim)) * 0.5).astype(mx.bfloat16)
+    state0 = mx.random.normal((batch, 32, DV, DK)) * 0.05
+    mx.eval(inputs, conv0, state0)
+
+    cache = ArraysCache(size=2)
+    cache[0], cache[1] = conv0, state0
+    verifier = (getattr(q4, "_Qwen4Verifier", None) or q4.Qwen4ExpBatchInvariantForward)()
+
+    tx = start_speculative_cache([cache], steps)
+    qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=False)
+    try:
+        got = verifier._gated_delta(mod, inputs, None, cache)
+        mx.eval(got)
+    finally:
+        qwen35_verify_qmm.set_verify_qmm_armed(False)
+    tx.commit(keeps)
+    mx.eval(cache[0], cache[1])
+
+    # Compare every batch row's output & post-rollback state against serial B=1 decode!
+    for b_idx, keep in enumerate(keeps):
+        ser = ArraysCache(size=2)
+        ser[0], ser[1] = conv0[b_idx : b_idx + 1], state0[b_idx : b_idx + 1]
+        ser_outs = []
+        for t in range(steps):
+            o_t = mod(inputs[b_idx : b_idx + 1, t : t + 1], cache=ser)
+            ser_outs.append(o_t)
+            if t + 1 == keep:
+                want_c, want_s = ser[0], ser[1]
+        if keep == 0:
+            want_c, want_s = conv0[b_idx : b_idx + 1], state0[b_idx : b_idx + 1]
+        want_out = mx.concatenate(ser_outs, axis=1)
+        mx.eval(want_out, want_c, want_s)
+        g_row = got[b_idx : b_idx + 1].astype(mx.float32)
+        w_row = want_out.astype(mx.float32)
+        cos = float(
+            (mx.sum(g_row * w_row) / (mx.linalg.norm(g_row) * mx.linalg.norm(w_row))).item()
+        )
+        assert cos >= 0.999, (batch, steps, b_idx, cos)
+        assert mx.max(mx.abs(cache[0][b_idx : b_idx + 1].astype(mx.float32) - want_c.astype(mx.float32))).item() <= 0.05
+        s_got = cache[1][b_idx : b_idx + 1]
+        s_cos = float(
+            (mx.sum(s_got * want_s) / (mx.linalg.norm(s_got) * mx.linalg.norm(want_s))).item()
+        )
+        assert s_cos >= 0.9995, (batch, steps, b_idx, s_cos)
+        assert mx.max(mx.abs(s_got - want_s)).item() <= 0.02

@@ -34,6 +34,8 @@ from omlx.patches.kv_roll import _roll_logical_prefix
 from omlx.patches.vlm_batch_kv_capacity import _ladder_capacity
 from omlx.patches import row_exact_gemv, row_exact_qmv
 from omlx.patches.module_cache import stacked_weights
+from omlx.custom_kernels import nax_skinny_qmm
+from omlx.custom_kernels.nax import is_nax_available
 from omlx.patches.qwen35_verify_qmm import _is_armed as is_verify_armed
 from omlx.patches.qwen35_verify_qmm import is_row_exact_armed
 
@@ -1460,7 +1462,9 @@ _BATCH_ROW_BANKS_ENABLED = True
 _GATHERED_BATCH_DISABLED = False
 # Decode is one query row and a verify window depth + 1; wider batched windows
 # are prefill and keep the dense masked path.
-_GATHERED_BATCH_MAX_QUERY = 16
+_GATHERED_BATCH_MAX_QUERY = 64
+_QSA_QKV_A8_MIN_ROWS = 96
+_QSA_O_A8_MIN_ROWS = 96
 # Set while a Lightning MTP one-row window runs the serial decode step: a verify
 # forward never feeds prompt priming.
 _MTP_ONE_ROW_STEP: ContextVar[bool] = ContextVar(
@@ -2130,22 +2134,23 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         rows = x.shape[0] * x.shape[1]
         k = int(x.shape[2])
         n = int(weights.shape[0])
-        qf = (
-            self._oq_a8_fast()
-            if (
-                rows >= 112
-                and first.bits == 8
-                and first.group_size == 64
-                and k % 64 == 0
-                and n % 64 == 0
-                and x.dtype in (mx.bfloat16, mx.float16)
-            )
-            else None
-        )
-        if qf is not None:
-            qa, sa, ra = qf.oq_a8_stage_a_natural(x.reshape(rows, k), 1)
-            proj = qf.oq_a8_qmm_t(
-                qa, sa, ra, weights, scales, biases, 8, 1, 800, packed=False
+        if (
+            rows >= _QSA_QKV_A8_MIN_ROWS
+            and first.bits == 8
+            and first.group_size in (64, 128)
+            and k % first.group_size == 0
+            and n % 32 == 0
+            and x.dtype in (mx.bfloat16, mx.float16)
+            and is_nax_available()
+        ):
+            proj = nax_skinny_qmm.q8a8_nax_32_linear(
+                x.reshape(rows, k),
+                weights,
+                scales,
+                biases,
+                k,
+                n,
+                group_size=first.group_size,
             ).reshape(x.shape[0], x.shape[1], n)
         else:
             proj = mx.quantized_matmul(
@@ -2174,35 +2179,103 @@ class Qwen4ExpAttention(Qwen3_5Attention):
         return cached
 
     @classmethod
-    def _oq_a8_o_proj(cls, linear, x: mx.array):
-        """INT8-activation NAX projection for wide (M>=112) QSA o_proj."""
+    def _oq_a8_o_proj_eligible(cls, linear, rows: int, k: int, dtype) -> bool:
         if not (
             is_verify_armed()
             and not _row_exact_verify_armed()
-            and x.ndim == 3
-            and x.dtype in (mx.bfloat16, mx.float16)
+            and dtype in (mx.bfloat16, mx.float16)
             and isinstance(linear, nn.QuantizedLinear)
             and linear.bits == 8
-            and linear.group_size == 64
+            and linear.group_size in (64, 128)
             and linear.mode == "affine"
             and linear.biases is not None
-            and linear.scales.dtype == x.dtype
-            and linear.biases.dtype == x.dtype
+            and linear.scales.dtype == dtype
+            and linear.biases.dtype == dtype
             and "bias" not in linear
+            and is_nax_available()
         ):
+            return False
+        n = int(linear.scales.shape[0])
+        return rows >= _QSA_O_A8_MIN_ROWS and k % linear.group_size == 0 and n % 32 == 0
+
+    @classmethod
+    def _oq_a8_o_proj(cls, linear, x: mx.array):
+        """Zero-spill uint4 32x32x32 INT8 NAX projection for wide QSA o_proj."""
+        if x.ndim != 3:
             return None
         rows = x.shape[0] * x.shape[1]
         k = int(x.shape[2])
+        if not cls._oq_a8_o_proj_eligible(linear, rows, k, x.dtype):
+            return None
         n = int(linear.scales.shape[0])
-        if rows < 112 or k % 64 != 0 or n % 64 != 0:
-            return None
-        qf = cls._oq_a8_fast()
-        if qf is None:
-            return None
-        qa, sa, ra = qf.oq_a8_stage_a_natural(x.reshape(rows, k), 1)
-        return qf.oq_a8_qmm_t(
-            qa, sa, ra, linear.weight, linear.scales, linear.biases, 8, 1, 800, packed=False
+        return nax_skinny_qmm.q8a8_nax_32_linear(
+            x.reshape(rows, k),
+            linear.weight,
+            linear.scales,
+            linear.biases,
+            k,
+            n,
+            group_size=linear.group_size,
         ).reshape(x.shape[0], x.shape[1], n)
+
+    @classmethod
+    def _oq_a8_gated_o_proj(
+        cls,
+        linear,
+        output: mx.array,
+        gate: mx.array,
+        *,
+        heads: int | None = None,
+        head_dim: int | None = None,
+        gate_interleaved: bool = False,
+    ):
+        """Zero-copy fused ``output * sigmoid(gate) -> StageA`` + 32x32x32 INT8 NAX QSA o_proj."""
+        if gate.dtype != output.dtype:
+            return None
+        if output.ndim == 4:
+            batch, h, length, d = (int(v) for v in output.shape)
+            k = h * d
+            expected_g_last = 2 * k if gate_interleaved else k
+            if gate.ndim != 3 or tuple(gate.shape) != (batch, length, expected_g_last):
+                return None
+        elif output.ndim == 3:
+            batch, length, k = (int(v) for v in output.shape)
+            expected_g_last = 2 * k if gate_interleaved else k
+            if gate.ndim != 3 or tuple(gate.shape) != (batch, length, expected_g_last):
+                return None
+            h = heads if heads is not None else 1
+            d = head_dim if head_dim is not None else k
+            if h * d != k:
+                return None
+        else:
+            return None
+        rows = batch * length
+        if not cls._oq_a8_o_proj_eligible(linear, rows, k, output.dtype):
+            return None
+        act_gs = int(linear.group_size)
+        if d % act_gs != 0:
+            return None
+        n = int(linear.scales.shape[0])
+        qa, sa, ra = nax_skinny_qmm.qsa_sigmoid_gate_stage_a(
+            output,
+            gate,
+            heads=h,
+            head_dim=d,
+            gate_interleaved=gate_interleaved,
+            group_size=act_gs,
+        )
+        return nax_skinny_qmm.q8a8_nax_32(
+            qa,
+            sa,
+            ra,
+            linear.weight,
+            linear.scales,
+            linear.biases,
+            k,
+            n,
+            group_size=linear.group_size,
+            act_group_size=act_gs,
+        ).reshape(batch, length, n)
 
     def _verify_attention_from_qkv(
         self,
@@ -2286,12 +2359,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 output = verify_sdpa(
                     queries, keys, values, cache=cache, scale=self.scale, mask=mask
                 )
-        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-        gated = output * mx.sigmoid(gate)
-        a8_out = self._oq_a8_o_proj(self.o_proj, gated)
+        # Zero-copy fused [B,H,L,D] transpose + interleaved q_proj gate + StageA + Q8A8.
+        a8_out = self._oq_a8_gated_o_proj(
+            self.o_proj,
+            output,
+            q_proj_output,
+            heads=self.num_attention_heads,
+            head_dim=self.head_dim,
+            gate_interleaved=True,
+        )
         if a8_out is not None:
             return a8_out
-        return _VERIFIER._linear(self.o_proj, gated)
+        output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
+        return _VERIFIER._linear(self.o_proj, output * mx.sigmoid(gate))
 
     def _gathered_text_prefill(
         self,
@@ -2977,12 +3057,20 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             scale=self.scale,
         )
         if output is not None:
-            output = output.reshape(batch, length, -1) * mx.sigmoid(gate)
-            return (
-                _target_verify_linear(self.o_proj, output)
-                if target_verify
-                else self.o_proj(output)
-            )
+            output = output.reshape(batch, length, -1)
+            if target_verify:
+                a8_out = self._oq_a8_gated_o_proj(
+                    self.o_proj,
+                    output,
+                    q_proj_output,
+                    heads=self.num_attention_heads,
+                    head_dim=self.head_dim,
+                    gate_interleaved=True,
+                )
+                if a8_out is not None:
+                    return a8_out
+                return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
+            return self.o_proj(output * mx.sigmoid(gate))
 
         # Each query sees its row's tokens up to itself.
         width = cache.index_offset
@@ -3029,13 +3117,19 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 mask=valid.reshape(batch * length, 1, 1, selected),
             ).reshape(batch, length, -1, head_dim)
         output = output.reshape(batch, length, -1)
-        gated = output * mx.sigmoid(gate)
         if target_verify:
-            a8_out = self._oq_a8_o_proj(self.o_proj, gated)
+            a8_out = self._oq_a8_gated_o_proj(
+                self.o_proj,
+                output,
+                q_proj_output,
+                heads=self.num_attention_heads,
+                head_dim=self.head_dim,
+                gate_interleaved=True,
+            )
             if a8_out is not None:
                 return a8_out
-            return _target_verify_linear(self.o_proj, gated)
-        return self.o_proj(gated)
+            return _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
+        return self.o_proj(output * mx.sigmoid(gate))
 
     def __call__(
         self,

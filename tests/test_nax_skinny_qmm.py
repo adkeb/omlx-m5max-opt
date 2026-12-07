@@ -193,3 +193,106 @@ def test_stacked_8bit_shared_expert_gate_up_and_down_matches_stock(rows):
     assert mx.allclose(got, ref, atol=2e-2, rtol=2e-2).item()
     # Mixed group_size kept individual scales intact.
     assert up.scales.shape[-1] == 2048 // 128
+
+
+@needs_nax
+@pytest.mark.parametrize("group_size", [64, 128])
+@pytest.mark.parametrize("rows", [33, 48, 64, 96, 129, 256])
+def test_q8a8_nax_32_matches_reference_gs64_and_gs128(group_size, rows):
+    K, N = 2048, 2048
+    w, sc, bi = _weights(K, N, 8, mx.bfloat16, seed=40 + group_size, group_size=group_size)
+    x = _rows(rows, K, mx.bfloat16, seed=50 + rows)
+    ref = mx.quantized_matmul(
+        x, w, scales=sc, biases=bi, transpose=True, group_size=group_size, bits=8, mode="affine"
+    )
+    got = nsq.q8a8_nax_32_linear(x, w, sc, bi, K, N, group_size=group_size)
+    mx.eval(ref, got)
+    assert got.shape == ref.shape and got.dtype == ref.dtype
+    cos = float(
+        (
+            mx.sum(got.astype(mx.float32) * ref.astype(mx.float32))
+            / (mx.linalg.norm(got.astype(mx.float32)) * mx.linalg.norm(ref.astype(mx.float32)))
+        ).item()
+    )
+    assert cos >= 0.9999, (group_size, rows, cos)
+
+
+@needs_nax
+@pytest.mark.parametrize("group_size", [64, 128])
+@pytest.mark.parametrize("rows", [32, 65, 128])
+def test_fused_stage_a_epilogues_match_unfused_stage_a(group_size, rows):
+    mx.random.seed(77 + rows + group_size)
+    # 1a) QSA sigmoid-gate StageA (2D flat contiguous)
+    out = (mx.random.normal((rows, 4096)) * 0.5).astype(mx.bfloat16)
+    gate = (mx.random.normal((rows, 4096)) * 0.8).astype(mx.bfloat16)
+    qa1, sa1, ra1 = nsq.qsa_sigmoid_gate_stage_a(out, gate, group_size=group_size)
+    qa0, sa0, ra0 = nsq.stage_a_natural(
+        (out.astype(mx.float32) * mx.sigmoid(gate.astype(mx.float32))).astype(mx.bfloat16),
+        group_size=group_size,
+    )
+    mx.eval(qa1, sa1, ra1, qa0, sa0, ra0)
+    assert mx.max(mx.abs(qa1.astype(mx.int32) - qa0.astype(mx.int32))).item() <= 1
+    assert mx.allclose(sa1, sa0, atol=1e-4, rtol=1e-3).item()
+
+    # 1b) QSA zero-copy 4D [B, H, L, D] + strided interleaved q_proj_output [B, L, 2*H*D]
+    b, h, d = 2, 16, 256
+    l = rows // b if rows % b == 0 else rows
+    b = 1 if rows % b != 0 else b
+    sdpa_out = (mx.random.normal((b, h, l, d)) * 0.5).astype(mx.bfloat16)
+    big_proj = (mx.random.normal((b, l, 2 * h * d + 1280)) * 0.8).astype(mx.bfloat16)
+    q_proj_strided = big_proj[:, :, : 2 * h * d]
+    qa_s, sa_s, ra_s = nsq.qsa_sigmoid_gate_stage_a(
+        sdpa_out, q_proj_strided, gate_interleaved=True, group_size=group_size
+    )
+    _, gate_ref = mx.split(q_proj_strided.reshape(b, l, h, 2 * d), 2, axis=-1)
+    gated_ref = (
+        sdpa_out.transpose(0, 2, 1, 3).reshape(b * l, h * d).astype(mx.float32)
+        * mx.sigmoid(gate_ref.reshape(b * l, h * d).astype(mx.float32))
+    ).astype(mx.bfloat16)
+    qa_sr, sa_sr, ra_sr = nsq.stage_a_natural(gated_ref, group_size=group_size)
+    mx.eval(qa_s, sa_s, ra_s, qa_sr, sa_sr, ra_sr)
+    assert mx.max(mx.abs(qa_s.astype(mx.int32) - qa_sr.astype(mx.int32))).item() <= 1
+    assert mx.allclose(sa_s, sa_sr, atol=1e-4, rtol=1e-3).item()
+
+    # 2) GDN RMSNorm-sigmoid StageA with strided z slice (zero-copy!)
+    hv = 32
+    y = (mx.random.normal((b, l, hv, 128)) * 0.5).astype(mx.bfloat16)
+    stacked = (mx.random.normal((b, l, hv * 128 + 8256)) * 0.8).astype(mx.bfloat16)
+    z_strided = stacked[:, :, 4096 : 4096 + hv * 128]
+    nw = (1.0 + mx.random.normal((128,)) * 0.1).astype(mx.bfloat16)
+    qa2, sa2, ra2 = nsq.gdn_norm_gate_stage_a(
+        y, z_strided, nw, 1e-6, hv, group_size=group_size
+    )
+    ref_norm = (
+        mx.fast.rms_norm(y, nw, 1e-6).astype(mx.float32)
+        * mx.sigmoid(z_strided.reshape(b, l, hv, 128).astype(mx.float32))
+    ).astype(mx.bfloat16).reshape(b * l, hv * 128)
+    qa_r, sa_r, ra_r = nsq.stage_a_natural(ref_norm, group_size=group_size)
+    mx.eval(qa2, sa2, ra2, qa_r, sa_r, ra_r)
+    assert mx.max(mx.abs(qa2.astype(mx.int32) - qa_r.astype(mx.int32))).item() <= 2
+    assert mx.allclose(sa2, sa_r, atol=1e-3, rtol=2e-3).item()
+
+
+@needs_nax
+@pytest.mark.parametrize("coal_store", [False, True])
+@pytest.mark.parametrize("act_gs", [64, 128])
+def test_q8a8_nax_32_gs128_act_modes_and_coal_store(coal_store, act_gs):
+    mx.random.seed(91 + act_gs + int(coal_store))
+    m, k, n = 133, 2048, 2048
+    x = (mx.random.normal((m, k)) * 0.25).astype(mx.bfloat16)
+    w_f = (mx.random.normal((n, k)) * 0.04).astype(mx.bfloat16)
+    wq, sc, bi = mx.quantize(w_f, group_size=128, bits=8, mode="affine")
+    ref = mx.quantized_matmul(
+        x, wq, scales=sc, biases=bi, transpose=True, group_size=128, bits=8, mode="affine"
+    )
+    got = nsq.q8a8_nax_32_linear(
+        x, wq, sc, bi, k, n, group_size=128, act_group_size=act_gs, coal_store=coal_store
+    )
+    mx.eval(ref, got)
+    cos = float(
+        (
+            mx.sum(got.astype(mx.float32) * ref.astype(mx.float32))
+            / (mx.linalg.norm(got.astype(mx.float32)) * mx.linalg.norm(ref.astype(mx.float32)))
+        ).item()
+    )
+    assert cos >= 0.9999, (coal_store, act_gs, cos)
