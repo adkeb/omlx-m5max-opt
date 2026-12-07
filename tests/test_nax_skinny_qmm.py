@@ -97,6 +97,11 @@ def test_route_takes_only_supported_9_to_48_row_calls(monkeypatch):
         for M in (17, 32, 64, 128):
             assert vq._verify_route(M, 4096, 2048, 8, gs, bf16) == "wasa_sk"
         assert vq._verify_route(16, 4096, 2048, 8, gs, bf16) != "wasa_sk"
+        assert vq._verify_route(256, 4096, 2048, 8, gs, bf16) is None
+    # Narrow-K shared_expert.down_proj (512->2048 gs128) takes wasa_sk at M=8..128.
+    for M in (8, 16, 32, 64, 128):
+        assert vq._verify_route(M, 512, 2048, 8, 128, bf16) == "wasa_sk"
+    assert vq._verify_route(256, 512, 2048, 8, 128, bf16) is None
     assert nsq.split(248320, 8, True) == 8
     assert nsq.split(248320, 8, False) == 4
     # 9..16 rows replace mma only; narrower outputs keep stock's exact-code path.
@@ -158,3 +163,33 @@ def test_armed_quantized_linear_takes_the_skinny_route(monkeypatch):
         vq.set_verify_qmm_armed(False)
     assert calls == [34]
     assert mx.allclose(routed, stock, atol=2e-2, rtol=2e-2).item()
+
+
+@needs_nax
+@pytest.mark.parametrize("rows", [16, 32, 64, 128])
+def test_stacked_8bit_shared_expert_gate_up_and_down_matches_stock(rows):
+    from types import SimpleNamespace
+    from mlx_vlm.models.qwen3_5.speculative_verifier import Qwen3_5BatchInvariantForward
+
+    assert vq.apply_verify_qmm_patch()
+    gate = nn.QuantizedLinear(2048, 512, bias=False, group_size=64, bits=8)
+    gate.weight, gate.scales, gate.biases = _weights(2048, 512, 8, mx.bfloat16, seed=21, group_size=64)
+    up = nn.QuantizedLinear(2048, 512, bias=False, group_size=128, bits=8)
+    up.weight, up.scales, up.biases = _weights(2048, 512, 8, mx.bfloat16, seed=22, group_size=128)
+    down = nn.QuantizedLinear(512, 2048, bias=False, group_size=128, bits=8)
+    down.weight, down.scales, down.biases = _weights(512, 2048, 8, mx.bfloat16, seed=23, group_size=128)
+    ff = SimpleNamespace(gate_proj=gate, up_proj=up, down_proj=down)
+    x = _rows(rows, 2048, mx.bfloat16, seed=24).reshape(1, rows, 2048)
+
+    ref = down(nn.silu(gate(x)) * up(x))
+    verifier = Qwen3_5BatchInvariantForward()
+    vq.set_verify_qmm_armed(True, row_exact=False)
+    try:
+        got = verifier._feed_forward(ff, x)
+        mx.eval(got, ref)
+    finally:
+        vq.set_verify_qmm_armed(False)
+    assert got.shape == ref.shape and got.dtype == ref.dtype
+    assert mx.allclose(got, ref, atol=2e-2, rtol=2e-2).item()
+    # Mixed group_size kept individual scales intact.
+    assert up.scales.shape[-1] == 2048 // 128

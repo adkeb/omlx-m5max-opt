@@ -1310,11 +1310,142 @@ def _patch_verify_grouped_linears() -> None:
     Qwen3_5BatchInvariantForward._linears = _linears
 
 
+def _stacked_8bit_gate_up(gate, up, x):
+    """Stack two 8-bit affine projections (e.g. shared_expert gate_proj/up_proj
+    2048->512x2) into one matmul without extra weight RAM, routing narrow
+    stacked outputs through exact BF16/FP16 ``wasa_sk_qmm`` where it wins."""
+    import mlx.core as mx
+    import mlx.nn as nn
+
+    if not (
+        _is_armed()
+        and not is_row_exact_armed()
+        and x.ndim == 3
+        and x.dtype in (mx.bfloat16, mx.float16)
+        and isinstance(gate, nn.QuantizedLinear)
+        and isinstance(up, nn.QuantizedLinear)
+        and gate.bits == 8
+        and up.bits == 8
+        and getattr(gate, "mode", "affine") == "affine"
+        and getattr(up, "mode", "affine") == "affine"
+        and gate.group_size in (64, 128)
+        and up.group_size in (64, 128)
+        and gate.biases is not None
+        and up.biases is not None
+        and gate.scales.dtype == x.dtype
+        and gate.biases.dtype == x.dtype
+        and up.scales.dtype == x.dtype
+        and up.biases.dtype == x.dtype
+        and "bias" not in gate
+        and "bias" not in up
+    ):
+        return None
+    batch, length, K = x.shape
+    rows = batch * length
+    if rows < 16 or K < 1024 or K % 512 != 0:
+        return None
+    n_gate = int(gate.scales.shape[0])
+    n_up = int(up.scales.shape[0])
+    n_total = n_gate + n_up
+    if n_total > 2048 or n_total % 32 != 0:
+        return None
+    if gate.weight.shape[1] * 4 != K or up.weight.shape[1] * 4 != K:
+        return None
+
+    key = (
+        id(gate.weight),
+        id(gate.scales),
+        id(gate.biases),
+        id(up.weight),
+        id(up.scales),
+        id(up.biases),
+    )
+    cached = getattr(gate, "_omlx_verify_stacked_gu", None)
+    if cached is None or cached[0] != key:
+        min_gs = min(int(gate.group_size), int(up.group_size))
+        mixed_gs = int(gate.group_size) != int(up.group_size)
+        weights = mx.concatenate([gate.weight, up.weight], axis=0)
+        if mixed_gs:
+            scales = mx.concatenate(
+                [
+                    gate.scales
+                    if int(gate.group_size) == min_gs
+                    else mx.repeat(gate.scales, int(gate.group_size) // min_gs, axis=-1),
+                    up.scales
+                    if int(up.group_size) == min_gs
+                    else mx.repeat(up.scales, int(up.group_size) // min_gs, axis=-1),
+                ],
+                axis=0,
+            )
+            biases = mx.concatenate(
+                [
+                    gate.biases
+                    if int(gate.group_size) == min_gs
+                    else mx.repeat(gate.biases, int(gate.group_size) // min_gs, axis=-1),
+                    up.biases
+                    if int(up.group_size) == min_gs
+                    else mx.repeat(up.biases, int(up.group_size) // min_gs, axis=-1),
+                ],
+                axis=0,
+            )
+        else:
+            scales = mx.concatenate([gate.scales, up.scales], axis=0)
+            biases = mx.concatenate([gate.biases, up.biases], axis=0)
+        mx.eval(weights, scales, biases)
+        gate.weight = weights[:n_gate]
+        up.weight = weights[n_gate:]
+        if not mixed_gs:
+            gate.scales = scales[:n_gate]
+            gate.biases = biases[:n_gate]
+            up.scales = scales[n_gate:]
+            up.biases = biases[n_gate:]
+        mx.eval(gate.weight, gate.scales, gate.biases, up.weight, up.scales, up.biases)
+        mx.clear_cache()
+        key = (
+            id(gate.weight),
+            id(gate.scales),
+            id(gate.biases),
+            id(up.weight),
+            id(up.scales),
+            id(up.biases),
+        )
+        cached = (key, weights, scales, biases, min_gs)
+        gate._omlx_verify_stacked_gu = cached
+    _, weights, scales, biases, gs = cached
+
+    if is_nax_available() and (17 <= rows <= 48 or 97 <= rows <= 256):
+        wm, sk = (1, 8) if rows <= 48 else (2, 4)
+        stacked = nax_skinny_qmm.wasa_sk_qmm(
+            x.reshape(rows, K),
+            weights,
+            scales,
+            biases,
+            K,
+            n_total,
+            group_size=gs,
+            wm=wm,
+            sk=sk,
+        ).reshape(batch, length, n_total)
+    else:
+        stacked = mx.quantized_matmul(
+            x,
+            weights,
+            scales=scales,
+            biases=biases,
+            transpose=True,
+            group_size=gs,
+            bits=8,
+            mode="affine",
+        )
+    return mx.split(stacked, [n_gate], axis=-1)
+
+
 def _patch_verify_swiglu() -> None:
     """Fuse the dense verify MLP's gate/up projections and swiglu into sg8."""
     try:
         from mlx_vlm.models.qwen3_5.speculative_verifier import (
             Qwen3_5BatchInvariantForward,
+            swiglu as _verifier_swiglu,
         )
     except ImportError:
         return
@@ -1329,26 +1460,27 @@ def _patch_verify_swiglu() -> None:
         gate = getattr(feed_forward, "gate_proj", None)
         up = getattr(feed_forward, "up_proj", None)
         down = getattr(feed_forward, "down_proj", None)
-        if (
-            down is not None
-            and not hasattr(feed_forward, "switch_mlp")
-            and sg8_swiglu_eligible(gate, up, x)
-        ):
-            batch, length, K = x.shape
-            hidden = vk_swiglu_sg8(
-                x.reshape(batch * length, K), gate, up, group_sums_for(x)
-            )
-            hidden = hidden.reshape(batch, length, -1)
-            if down.group_size == _SUM_GROUP and sg8_eligible(
-                batch * length,
-                hidden.shape[-1],
-                down.scales.shape[0],
-                down.bits,
-                down.group_size,
-                hidden.dtype,
-            ):
-                register_group_sums(hidden, group_sums(hidden))
-            return self._linear(down, hidden)
+        if down is not None and not hasattr(feed_forward, "switch_mlp"):
+            if sg8_swiglu_eligible(gate, up, x):
+                batch, length, K = x.shape
+                hidden = vk_swiglu_sg8(
+                    x.reshape(batch * length, K), gate, up, group_sums_for(x)
+                )
+                hidden = hidden.reshape(batch, length, -1)
+                if down.group_size == _SUM_GROUP and sg8_eligible(
+                    batch * length,
+                    hidden.shape[-1],
+                    down.scales.shape[0],
+                    down.bits,
+                    down.group_size,
+                    hidden.dtype,
+                ):
+                    register_group_sums(hidden, group_sums(hidden))
+                return self._linear(down, hidden)
+            stacked = _stacked_8bit_gate_up(gate, up, x)
+            if stacked is not None:
+                gate_out, up_out = stacked
+                return self._linear(down, _verifier_swiglu(gate_out, up_out))
         return original(self, feed_forward, x)
 
     _feed_forward._omlx_sg8_swiglu = True
@@ -1593,22 +1725,26 @@ def skinny_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -
 
 
 def wasa_sk_eligible(M: int, K: int, N: int, bits: int, group_size: int, dtype) -> bool:
-    """Exact 8-bit split-K W-as-A NAX kernel for narrow-N, wide-K projections
-    (e.g. GDN out_proj / QSA o_proj: 4096->2048 at M=17..128)."""
+    """Exact 8-bit split-K W-as-A NAX kernel for narrow-N projections:
+    - Wide-K (K >= 4096, 1024 <= N <= 2048, e.g. GDN out_proj / QSA o_proj) at M=17..128.
+    - Narrow-K (K == 512, N == 2048, e.g. shared_expert.down_proj) at M=8..128.
+    """
     import mlx.core as mx
 
     m, k, n, b, gs = int(M), int(K), int(N), int(bits), int(group_size)
-    return (
+    if not (
         b == 8
         and gs in (64, 128)
         and dtype in (mx.bfloat16, mx.float16)
-        and 17 <= m <= 128
-        and k >= 4096
-        and k % 512 == 0
-        and 1024 <= n <= 2048
         and n % 32 == 0
         and is_nax_available()
-    )
+    ):
+        return False
+    if 17 <= m <= 128 and k >= 4096 and k % 512 == 0 and 1024 <= n <= 2048:
+        return True
+    if 8 <= m <= 128 and k == 512 and n == 2048:
+        return True
+    return False
 
 
 def _verify_route(rows: int, K: int, N: int, bits: int, group_size: int, dtype):
@@ -1659,9 +1795,17 @@ def run_route(layer, x2, route: str, *, sums=None):
             *args, K, N, bits=layer.bits, group_size=layer.group_size
         )
     if route == "wasa_sk":
-        K, N = int(x2.shape[1]), int(layer.scales.shape[0])
+        M, K, N = int(x2.shape[0]), int(x2.shape[1]), int(layer.scales.shape[0])
+        if K < 4096:
+            wm, sk = (1, 4) if M <= 32 else (2, 2)
+        elif M <= 48:
+            wm, sk = 1, 8
+        elif M <= 96:
+            wm, sk = 1, 4
+        else:
+            wm, sk = 2, 4
         return nax_skinny_qmm.wasa_sk_qmm(
-            *args, K, N, group_size=layer.group_size
+            *args, K, N, group_size=layer.group_size, wm=wm, sk=sk
         )
     if route == "mma":
         return vk_qmm_mma(*args, group_size=layer.group_size, bits=layer.bits)

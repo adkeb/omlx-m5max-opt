@@ -1887,3 +1887,74 @@ def test_qwen4_armed_non_row_exact_verify_engages_fused_step_and_norm_gate(
         af, bf = cache[i].astype(mx.float32), serial_keep[i].astype(mx.float32)
         rel_l2 = (mx.linalg.norm(af - bf) / mx.maximum(mx.linalg.norm(bf), 1e-6)).item()
         assert rel_l2 < 1.5e-2, (i, rel_l2)
+
+
+@pytest.mark.skipif(not mx.metal.is_available(), reason="requires Metal")
+def test_qwen4_fused_pending_partial_accept_replay_chained_and_decode(
+    monkeypatch, qwen4_verify
+):
+    """Consecutive partial accepts (crossing MAX_S=16) fuse their state replay
+    into the next verify or decode launch bit-for-bit identically to serial."""
+    from mlx_vlm.models.cache import ArraysCache
+    from mlx_vlm.models.qwen4_exp import language as q4
+    from mlx_vlm.speculative.cache_state import start_speculative_cache
+
+    from omlx.patches import qwen35_verify_qmm
+
+    mod = _real_qwen4_decode_module(
+        ((8, 64), (8, 128), (8, 128), (8, 128)), 91, mx.bfloat16, 2048, 32
+    )
+    mod.out_proj = _random_projection(32 * DV, 2048, 8, 128, mx.bfloat16)
+    mx.eval(mod.parameters())
+
+    fused_replays = []
+    orig_replay_fused = prework_mod.qwen4_verify_step_replay_fused
+
+    def counted_replay_fused(*args, **kwargs):
+        fused_replays.append((int(args[0].shape[1]), int(args[3].shape[1])))
+        return orig_replay_fused(*args, **kwargs)
+
+    monkeypatch.setattr(prework_mod, "qwen4_verify_step_replay_fused", counted_replay_fused)
+
+    _, conv0, state0 = _verify_inputs(1, 92, mx.bfloat16, 2048, 32)
+    cache = ArraysCache(size=2)
+    cache[0], cache[1] = conv0, state0
+    serial = ArraysCache(size=2)
+    serial[0], serial[1] = conv0, state0
+
+    verifier = (getattr(q4, "_Qwen4Verifier", None) or q4.Qwen4ExpBatchInvariantForward)()
+    # 5 consecutive verify blocks with partial accepts [3, 5, 4, 6, 3] (sum=21 > 16)
+    # followed by a 1-token decode step consuming the final pending replay.
+    blocks = [
+        _verify_inputs(8, 100 + idx, mx.bfloat16, 2048, 32)[0]
+        for idx in range(5)
+    ]
+    keeps = [3, 5, 4, 6, 3]
+    for blk, keep in zip(blocks, keeps):
+        tx = start_speculative_cache([cache], blk.shape[1])
+        qwen35_verify_qmm.set_verify_qmm_armed(True, row_exact=True)
+        try:
+            got = verifier._gated_delta(mod, blk, None, cache)
+            mx.eval(got)
+        finally:
+            qwen35_verify_qmm.set_verify_qmm_armed(False)
+        tx.commit([keep])
+        assert getattr(cache, "_omlx_qwen4_pending", None) is not None
+
+        for t in range(keep):
+            want = mod(blk[:, t : t + 1], cache=serial)
+            mx.eval(want, serial[0], serial[1])
+            assert _same(want[:, 0], got[:, t]), (keep, t)
+
+    # Final 1-row decode consumes the pending replay in one launch.
+    dec_in = _verify_inputs(1, 200, mx.bfloat16, 2048, 32)[0]
+    dec_got = mod(dec_in, cache=cache)
+    dec_want = mod(dec_in, cache=serial)
+    mx.eval(dec_got, cache[0], cache[1], dec_want, serial[0], serial[1])
+    assert _same(dec_got, dec_want)
+    assert _same(cache[0], serial[0])
+    assert _same(cache[1], serial[1])
+    assert getattr(cache, "_omlx_qwen4_pending", None) is None
+    # Chained pending lengths: (3,8), (3+5=8,8), (8+4=12,8), (6,8 [flushed 12 since 12+6>16]), (6+3=9,1)
+    assert qwen4_verify == [8]
+    assert fused_replays == [(3, 8), (8, 8), (12, 8), (6, 8), (9, 1)]
