@@ -44,6 +44,38 @@ class BatchPolicy:
         self.last_mode = None
         self._timing_interrupted = False
 
+    def inherit_shrunk(self, parent: "BatchPolicy") -> bool:
+        """Carry over warm calibration when a cohort shrinks (e.g. B=4->3->2).
+
+        Avoids re-running standard-decode warmup and a full depth sweep every
+        time a request finishes, while keeping baseline timings unscaled so
+        transient GPU jitter does not trigger a false park.
+        """
+        if (
+            self.fixed
+            or parent.fixed
+            or self.remaining > 0
+            or parent.remaining > 0
+            or self.max_depth != parent.max_depth
+            or not (set(self.uids) < set(parent.uids))
+            or len(parent.standard) < 3
+        ):
+            return False
+        self.standard_warmup = 0
+        self.standard = deque(parent.standard, maxlen=self.standard.maxlen)
+        self.acceptance = list(parent.acceptance)
+        self.reached = list(parent.reached)
+        for depth, costs in parent.costs.items():
+            if 1 <= depth <= self.max_depth and costs:
+                self.costs[depth] = deque(costs, maxlen=costs.maxlen)
+                self.last_seen[depth] = 0.0
+        if parent.cur in self.costs:
+            self.cur = parent.cur
+        self.losing = 0
+        self.clear_losing = 0
+        self.decisions = 0
+        return True
+
     def interrupt_timing(self):
         self._timing_interrupted = True
 

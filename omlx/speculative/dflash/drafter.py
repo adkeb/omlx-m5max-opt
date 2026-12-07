@@ -815,11 +815,10 @@ class DFlashDrafter:
             self.kind == "dflash2"
             and self.causal
             and self.query_windows
-            and batch == 1
-            and rows[0][-1] is None
+            and all(r[-1] is None for r in rows)
         ):
             # Invariant: an unwrapped ring keeps each position in its own slot.
-            end = max(1, bases[0] + lengths[0])
+            end = max(1, max(b + n for b, n in zip(bases, lengths)))
             capacity = min(capacity, ((end + 127) // 128) * 128)
         cohort = self._assemble_cohort(uids, dtype, capacity)
         capacity = cohort.pos.shape[-1]
@@ -866,8 +865,8 @@ class DFlashDrafter:
 
         use_compiled = (
             self.kind == "dflash2"
-            and batch == 1
             and not wide
+            and len(set(lengths)) == 1
             and 0 < lengths[0] <= 16
             and lengths[0] == width
             and self.value_scale is None
@@ -886,6 +885,7 @@ class DFlashDrafter:
 
                 def _body(h_arg, h_ctx_arg, mask_arg, base_arg, q_off_arg, slots_arg, *kv_rings):
                     h_cur = h_arg
+                    bsz = h_cur.shape[0]
                     w_len = h_ctx_arg.shape[1]
                     b_len = h_cur.shape[1]
                     nk, nv = [], []
@@ -902,28 +902,29 @@ class DFlashDrafter:
                         )
                         ctx_k_norm = getattr(attn, "k_norm_ctx", attn.k_norm)
                         ctx_keys = ctx_k_norm(
-                            ctx_keys.reshape(1, w_len, attn.n_kv_heads, attn.head_dim)
+                            ctx_keys.reshape(bsz, w_len, attn.n_kv_heads, attn.head_dim)
                         ).transpose(0, 2, 1, 3)
                         ctx_values = ctx_values.reshape(
-                            1, w_len, attn.n_kv_heads, attn.head_dim
+                            bsz, w_len, attn.n_kv_heads, attn.head_dim
                         ).transpose(0, 2, 1, 3)
                         ctx_keys = rope_ref(ctx_keys, offset=base_arg)
 
                         rk = mx.stop_gradient(kv_rings[li])
                         rv = mx.stop_gradient(kv_rings[n_layers + li])
-                        rk[0, :, slots_arg, :] = ctx_keys[0]
-                        rv[0, :, slots_arg, :] = ctx_values[0]
+                        for bi in range(bsz):
+                            rk[bi, :, slots_arg[bi], :] = ctx_keys[bi]
+                            rv[bi, :, slots_arg[bi], :] = ctx_values[bi]
                         nk.append(rk)
                         nv.append(rv)
 
                         queries = attn.q_norm(
-                            queries.reshape(1, b_len, attn.n_heads, -1)
+                            queries.reshape(bsz, b_len, attn.n_heads, -1)
                         ).transpose(0, 2, 1, 3)
                         prop_keys = attn.k_norm(
-                            prop_keys.reshape(1, b_len, attn.n_kv_heads, -1)
+                            prop_keys.reshape(bsz, b_len, attn.n_kv_heads, -1)
                         ).transpose(0, 2, 1, 3)
                         prop_values = prop_values.reshape(
-                            1, b_len, attn.n_kv_heads, -1
+                            bsz, b_len, attn.n_kv_heads, -1
                         ).transpose(0, 2, 1, 3)
                         queries = rope_ref(queries, offset=q_off_arg)
                         prop_keys = rope_ref(prop_keys, offset=q_off_arg)
@@ -937,7 +938,7 @@ class DFlashDrafter:
                             mask=mask_arg,
                             sinks=getattr(attn, "attention_sink_bias", None),
                         )
-                        attended = attended.transpose(0, 2, 1, 3).reshape(1, b_len, -1)
+                        attended = attended.transpose(0, 2, 1, 3).reshape(bsz, b_len, -1)
                         attended = attn.o_proj(variants.gate_output(attn, x, attended))
                         if attention_conv is not None:
                             h_cur = kernels.conv_finish_res(
@@ -968,7 +969,7 @@ class DFlashDrafter:
                 mask,
                 base_arr,
                 query_offsets,
-                write_slots[0],
+                mx.stack(write_slots, axis=0),
                 *cohort.keys,
                 *cohort.values,
             )
