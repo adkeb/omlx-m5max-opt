@@ -2400,6 +2400,22 @@ def _qwen4_verify(plan, inputs, cache):
     return out_rows(gated)
 
 
+_OQ_A8_FAST = False
+
+
+def _oq_a8_fast():
+    """Return ``quant_matmul.fast`` when native oQ A8 kernels are available."""
+    global _OQ_A8_FAST
+    if _OQ_A8_FAST is False:
+        try:
+            from omlx.custom_kernels.quant_matmul import fast as quant_fast
+
+            _OQ_A8_FAST = quant_fast if quant_fast.oq_a8_available() else None
+        except Exception:
+            _OQ_A8_FAST = None
+    return _OQ_A8_FAST
+
+
 def _qwen4_fused_in_proj(layer, inputs):
     """Run the four GDN in-projections as one stacked matmul, or None."""
     projections = (
@@ -2440,6 +2456,21 @@ def _qwen4_fused_in_proj(layer, inputs):
                 n,
                 bits=bits,
                 group_size=group_size,
+            ).reshape(inputs.shape[0], inputs.shape[1], n)
+        elif (
+            bits == 8
+            and group_size == 64
+            and mode == "affine"
+            and rows >= 96
+            and k % 64 == 0
+            and n % 64 == 0
+            and inputs.dtype in (mx.bfloat16, mx.float16)
+            and _oq_a8_fast() is not None
+        ):
+            qf = _oq_a8_fast()
+            qa, sa, ra = qf.oq_a8_stage_a_natural(inputs.reshape(rows, k), 1)
+            proj = qf.oq_a8_qmm_t(
+                qa, sa, ra, weights, scales, biases, 8, 1, 800, packed=False
             ).reshape(inputs.shape[0], inputs.shape[1], n)
         else:
             proj = mx.quantized_matmul(

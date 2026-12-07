@@ -2127,17 +2127,82 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             cached = (key, weights, scales, biases, split_indices)
             first._omlx_qsa_stacked_qkv_idx = cached
         _, weights, scales, biases, split_indices = cached
-        proj = mx.quantized_matmul(
-            x,
-            weights,
-            scales=scales,
-            biases=biases,
-            transpose=True,
-            group_size=first.group_size,
-            bits=first.bits,
-            mode=first.mode,
+        rows = x.shape[0] * x.shape[1]
+        k = int(x.shape[2])
+        n = int(weights.shape[0])
+        qf = (
+            self._oq_a8_fast()
+            if (
+                rows >= 112
+                and first.bits == 8
+                and first.group_size == 64
+                and k % 64 == 0
+                and n % 64 == 0
+                and x.dtype in (mx.bfloat16, mx.float16)
+            )
+            else None
         )
+        if qf is not None:
+            qa, sa, ra = qf.oq_a8_stage_a_natural(x.reshape(rows, k), 1)
+            proj = qf.oq_a8_qmm_t(
+                qa, sa, ra, weights, scales, biases, 8, 1, 800, packed=False
+            ).reshape(x.shape[0], x.shape[1], n)
+        else:
+            proj = mx.quantized_matmul(
+                x,
+                weights,
+                scales=scales,
+                biases=biases,
+                transpose=True,
+                group_size=first.group_size,
+                bits=first.bits,
+                mode=first.mode,
+            )
         return tuple(mx.split(proj, split_indices, axis=-1))
+
+    @staticmethod
+    def _oq_a8_fast():
+        cached = getattr(Qwen4ExpAttention, "_omlx_oq_a8_fast", False)
+        if cached is False:
+            try:
+                from omlx.custom_kernels.quant_matmul import fast as quant_fast
+
+                cached = quant_fast if quant_fast.oq_a8_available() else None
+            except Exception:
+                cached = None
+            Qwen4ExpAttention._omlx_oq_a8_fast = cached
+        return cached
+
+    @classmethod
+    def _oq_a8_o_proj(cls, linear, x: mx.array):
+        """INT8-activation NAX projection for wide (M>=112) QSA o_proj."""
+        if not (
+            is_verify_armed()
+            and not _row_exact_verify_armed()
+            and x.ndim == 3
+            and x.dtype in (mx.bfloat16, mx.float16)
+            and isinstance(linear, nn.QuantizedLinear)
+            and linear.bits == 8
+            and linear.group_size == 64
+            and linear.mode == "affine"
+            and linear.biases is not None
+            and linear.scales.dtype == x.dtype
+            and linear.biases.dtype == x.dtype
+            and "bias" not in linear
+        ):
+            return None
+        rows = x.shape[0] * x.shape[1]
+        k = int(x.shape[2])
+        n = int(linear.scales.shape[0])
+        if rows < 112 or k % 64 != 0 or n % 64 != 0:
+            return None
+        qf = cls._oq_a8_fast()
+        if qf is None:
+            return None
+        qa, sa, ra = qf.oq_a8_stage_a_natural(x.reshape(rows, k), 1)
+        return qf.oq_a8_qmm_t(
+            qa, sa, ra, linear.weight, linear.scales, linear.biases, 8, 1, 800, packed=False
+        ).reshape(x.shape[0], x.shape[1], n)
 
     def _verify_attention_from_qkv(
         self,
@@ -2222,7 +2287,11 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                     queries, keys, values, cache=cache, scale=self.scale, mask=mask
                 )
         output = output.transpose(0, 2, 1, 3).reshape(batch, length, -1)
-        return _VERIFIER._linear(self.o_proj, output * mx.sigmoid(gate))
+        gated = output * mx.sigmoid(gate)
+        a8_out = self._oq_a8_o_proj(self.o_proj, gated)
+        if a8_out is not None:
+            return a8_out
+        return _VERIFIER._linear(self.o_proj, gated)
 
     def _gathered_text_prefill(
         self,
@@ -2330,11 +2399,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
             )
         output = outputs[0] if len(outputs) == 1 else mx.concatenate(outputs, axis=1)
         output = output.reshape(batch, length, -1)
-        return (
-            _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
-            if target_verify
-            else self.o_proj(output * mx.sigmoid(gate))
-        )
+        gated = output * mx.sigmoid(gate)
+        if target_verify:
+            a8_out = self._oq_a8_o_proj(self.o_proj, gated)
+            if a8_out is not None:
+                return a8_out
+            return _target_verify_linear(self.o_proj, gated)
+        return self.o_proj(gated)
 
     def _gathered_text_decode(
         self,
@@ -2950,11 +3021,13 @@ class Qwen4ExpAttention(Qwen3_5Attention):
                 mask=valid.reshape(batch * length, 1, 1, selected),
             ).reshape(batch, length, -1, head_dim)
         output = output.reshape(batch, length, -1)
-        return (
-            _target_verify_linear(self.o_proj, output * mx.sigmoid(gate))
-            if target_verify
-            else self.o_proj(output * mx.sigmoid(gate))
-        )
+        gated = output * mx.sigmoid(gate)
+        if target_verify:
+            a8_out = self._oq_a8_o_proj(self.o_proj, gated)
+            if a8_out is not None:
+                return a8_out
+            return _target_verify_linear(self.o_proj, gated)
+        return self.o_proj(gated)
 
     def __call__(
         self,
