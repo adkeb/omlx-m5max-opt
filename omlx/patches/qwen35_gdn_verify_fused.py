@@ -808,6 +808,7 @@ def apply_arrays_cache_replay_patch() -> bool:
     from mlx_vlm.models.qwen3_5.language import Qwen3_5RMSNormGated
 
     orig_recorded = ArraysCache._recorded_length
+    orig_validate = ArraysCache.validate_speculation
     orig_commit = ArraysCache.commit_speculation
 
     def _recorded_length(self, index):
@@ -818,46 +819,142 @@ def apply_arrays_cache_replay_patch() -> bool:
             return record[2].shape[1]
         return orig_recorded(self, index)
 
+    def validate_speculation(self, lengths, generation=None):
+        transaction = self._speculation
+        if transaction is None:
+            raise RuntimeError("No speculative cache transaction is active.")
+        if generation is not None and generation != transaction["generation"]:
+            raise RuntimeError("Attempted to commit a stale cache transaction.")
+        if isinstance(lengths, list) and len(lengths) == 1 and self.batch_size == 1:
+            total = transaction["length"]
+            val = int(lengths[0])
+            if val < 0 or val > total:
+                raise ValueError(
+                    f"Speculative commit length must be between 0 and {total}."
+                )
+            resolved = [val]
+            records = transaction["records"]
+            initial_state = transaction["initial_state"]
+            cur_cache = self.cache
+            for idx in range(len(initial_state)):
+                if initial_state[idx] is not cur_cache[idx] and idx not in records:
+                    raise RuntimeError(
+                        "Speculative cache state changed without temporal records for "
+                        f"slots {[idx]}."
+                    )
+            for idx, rec in records.items():
+                kind = rec[0]
+                if kind == "deferred" or kind == "replay":
+                    rlen = rec[3]
+                elif kind == "window":
+                    rlen = rec[1].shape[1] - rec[2]
+                elif kind == "window_pair":
+                    rlen = rec[2].shape[1]
+                else:
+                    rlen = self._recorded_length(idx)
+                if rlen != total:
+                    raise RuntimeError(
+                        "Temporal cache history does not cover the full window."
+                    )
+            transaction["_validated"] = (generation, resolved)
+            return transaction, resolved
+        return orig_validate(self, lengths, generation)
+
     def commit_speculation(self, lengths, generation=None):
         transaction = self._speculation
         if transaction is None:
             return orig_commit(self, lengths, generation)
         records = transaction["records"]
-        custom = {
-            index: record
-            for index, record in records.items()
-            if record[0] in ("replay", "window_pair", "deferred")
-        }
-        if not custom:
+        if not records:
             return orig_commit(self, lengths, generation)
-        _, resolved = self.validate_speculation(lengths, generation)
-        if len(custom) == len(records):
-            # Fast path: every recorded slot is handled below; skip deleting records
-            # and re-validating inside orig_commit.
-            init_meta = transaction["initial_metadata"]
-            if (
-                self._left_padding is not None
-                or self._lengths is not None
-                or init_meta != (None, 0, None, 0)
-            ):
-                self._restore_speculative_metadata(resolved, init_meta)
-            self._speculation = None
-        else:
-            # The stock commit then sees these slots as untouched.
+        # Single-pass fast path whenever every recorded slot is replay, deferred,
+        # window_pair, or stock window (covers 30/30 Qwen4 GDN + PLE layers).
+        all_fast = True
+        has_custom = False
+        for rec in records.values():
+            k0 = rec[0]
+            if k0 in ("replay", "window_pair", "deferred"):
+                has_custom = True
+            elif k0 != "window":
+                all_fast = False
+        if not all_fast:
+            if not has_custom:
+                return orig_commit(self, lengths, generation)
+            custom = {
+                index: record
+                for index, record in records.items()
+                if record[0] in ("replay", "window_pair", "deferred")
+            }
+            _, resolved = self.validate_speculation(lengths, generation)
             for index in custom:
                 del records[index]
                 self.cache[index] = transaction["initial_state"][index]
             orig_commit(self, lengths, generation)
-        for index, record in custom.items():
+            for index, record in custom.items():
+                kind = record[0]
+                if kind == "replay":
+                    _commit_replay(self, index, record, resolved)
+                elif kind == "deferred":
+                    _commit_deferred(self, index, record, resolved)
+                else:
+                    _commit_window(self, index, record, resolved)
+            return
+
+        cached_val = transaction.get("_validated")
+        if (
+            cached_val is not None
+            and cached_val[0] == generation
+            and isinstance(lengths, list)
+            and cached_val[1] == lengths
+        ):
+            resolved = cached_val[1]
+        else:
+            _, resolved = self.validate_speculation(lengths, generation)
+        total = transaction["length"]
+        init_state = transaction["initial_state"]
+        init_meta = transaction["initial_metadata"]
+        if (
+            self._left_padding is not None
+            or self._lengths is not None
+            or init_meta != (None, 0, None, 0)
+        ):
+            self._restore_speculative_metadata(resolved, init_meta)
+        self._speculation = None
+        uniform = len(resolved) == 1 or len(set(resolved)) == 1
+        keep0 = resolved[0]
+        for index, record in records.items():
             kind = record[0]
-            if kind == "replay":
-                _commit_replay(self, index, record, resolved)
-            elif kind == "deferred":
+            if kind == "deferred":
                 _commit_deferred(self, index, record, resolved)
-            else:
+            elif kind == "replay":
+                _commit_replay(self, index, record, resolved)
+            elif kind == "window_pair":
                 _commit_window(self, index, record, resolved)
+            else:
+                # Stock "window": ("window", source, width)
+                _, source, width = record
+                if uniform:
+                    if keep0 == 0:
+                        self.cache[index] = init_state[index]
+                    elif (
+                        keep0 == total
+                        and self.cache[index] is not init_state[index]
+                        and self.cache[index].shape
+                        == (source.shape[0], width, *source.shape[2:])
+                        and self.cache[index].dtype == source.dtype
+                    ):
+                        pass
+                    else:
+                        self.cache[index] = mx.contiguous(
+                            source[:, keep0 : keep0 + width]
+                        )
+                else:
+                    self.cache[index] = self._select_speculative_window(
+                        record, resolved
+                    )
 
     ArraysCache._recorded_length = _recorded_length
+    ArraysCache.validate_speculation = validate_speculation
     ArraysCache.commit_speculation = commit_speculation
     _NORM_CLASS = Qwen3_5RMSNormGated
     _PATCHED = True

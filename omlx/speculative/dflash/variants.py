@@ -67,13 +67,40 @@ def project_qkv(attn, x: mx.array, context: mx.array) -> tuple:
     fused = getattr(attn, "qkv_proj", None)
     if fused is None:
         project_kv = getattr(attn, "_project_kv", None)
+        width = int(context.shape[1])
+        batch_kv = (
+            width > 0
+            and width + int(x.shape[1]) >= 8
+            and context.dtype == x.dtype
+            and context.shape[0] == x.shape[0]
+        )
         if project_kv is None:
+            if batch_kv:
+                cx = mx.concatenate([context, x], axis=1)
+                ka = attn.k_proj(cx)
+                va = attn.v_proj(cx)
+                return (
+                    attn.q_proj(x),
+                    ka[:, :width],
+                    va[:, :width],
+                    ka[:, width:],
+                    va[:, width:],
+                )
             return (
                 attn.q_proj(x),
                 attn.k_proj(context),
                 attn.v_proj(context),
                 attn.k_proj(x),
                 attn.v_proj(x),
+            )
+        if batch_kv:
+            ka, va = project_kv(mx.concatenate([context, x], axis=1))
+            return (
+                attn.q_proj(x),
+                ka[:, :width],
+                va[:, :width],
+                ka[:, width:],
+                va[:, width:],
             )
         return (attn.q_proj(x), *project_kv(context), *project_kv(x))
     # One read of the fused weight serves the context and the block rows.

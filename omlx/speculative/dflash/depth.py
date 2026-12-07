@@ -176,12 +176,13 @@ class DraftDepthController:
         drafts = getattr(state, "block_drafts", None)
         full = False
         if drafts is not None and accepted is not None:
-            tokens = drafts.tolist()
-            k = min(int(k), len(tokens))
+            n_drafts = int(drafts.shape[0]) if hasattr(drafts, "shape") else len(drafts)
+            k = min(int(k), n_drafts)
             for j in range(min(k, accepted + 1, self.max_depth)):
                 self._label(j, j < accepted)
-            if accepted == k < len(tokens):
-                full = tokens[k] == emitted
+            if accepted == k < n_drafts:
+                nxt = int(drafts[k].item()) if hasattr(drafts, "shape") else int(drafts[k])
+                full = nxt == emitted
                 if k < self.max_depth:
                     self._label(k, full)
         self.after_full = full

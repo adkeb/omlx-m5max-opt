@@ -69,6 +69,58 @@ def conv_finish(conv, hidden: mx.array, dynamic: mx.array) -> mx.array:
     return _convolve(conv, hidden, dynamic, 1)
 
 
+_CONV_FINISH_RES_SOURCE = """
+    uint e = thread_position_in_grid.x;
+    uint L = uint(x_shape[1]);
+    uint c = e % H;
+    uint t = (e / H) % L;
+    uint bl = e / H;
+    uint g = c / GS;
+    T acc = T(0);
+    for (int o = 0; o < KS; ++o) {
+        T xv = int(t) >= o ? x[e - uint(o) * H] : T(0);
+        T k = static_cast<T>(
+            float(base[(KS + o) * H + c]) + float(dyn[((bl * 2 + 1) * KS + o) * G + g]));
+        T prod = static_cast<T>(float(k) * float(xv));
+        acc = static_cast<T>(float(acc) + float(prod));
+    }
+    out[e] = static_cast<T>(float(res[e]) + float(acc));
+"""
+_CONV_FINISH_RES_KERNEL = None
+
+
+def conv_finish_res(
+    conv, hidden: mx.array, dynamic: mx.array, residual: mx.array
+) -> mx.array:
+    """Bit-exact fused ``residual + conv_finish(conv, hidden, dynamic)``."""
+    global _CONV_FINISH_RES_KERNEL
+    if hidden.dtype != residual.dtype:
+        return residual + _convolve(conv, hidden, dynamic, 1)
+    if _CONV_FINISH_RES_KERNEL is None:
+        _CONV_FINISH_RES_KERNEL = mx.fast.metal_kernel(
+            name="omlx_dflash2_conv_finish_res",
+            input_names=["x", "dyn", "base", "res"],
+            output_names=["out"],
+            source=_CONV_FINISH_RES_SOURCE,
+        )
+    width = hidden.shape[2]
+    (out,) = _CONV_FINISH_RES_KERNEL(
+        inputs=[hidden, dynamic, conv.base_kernel, residual],
+        template=[
+            ("T", hidden.dtype),
+            ("H", width),
+            ("GS", conv.group_size),
+            ("G", width // conv.group_size),
+            ("KS", conv.kernel_size),
+        ],
+        grid=(hidden.size, 1, 1),
+        threadgroup=(256, 1, 1),
+        output_shapes=[hidden.shape],
+        output_dtypes=[hidden.dtype],
+    )
+    return out
+
+
 # One threadgroup per row walks the positions: simdgroup c scores candidate
 # c against the previous pick, then simdgroup 0 applies the row's filters
 # (as ``selection.sample_candidates``) and draws by inverse CDF. Temperature <= 0
