@@ -16,21 +16,26 @@ Reference: mlx-lm/mlx_lm/models/cache.py (save_prompt_cache, load_prompt_cache)
 
 from __future__ import annotations
 
+import atexit
 import contextlib
 import errno
+import fcntl
 import hashlib
 import json
 import logging
+import math
 import os
 import queue
 import shutil
 import stat
 import struct
+import sys
 import threading
 import time
 import uuid
 import weakref
 from collections import Counter, OrderedDict
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
@@ -46,6 +51,7 @@ from .pooling_delta import (
     POOLING_CACHE_DELTA_FORMAT_VERSION,
 )
 from .stats import PagedSSDCacheStats
+from .type_registry import CacheTypeRegistry
 
 logger = logging.getLogger(__name__)
 
@@ -942,6 +948,7 @@ def _load_nstate_flat(
 
 _MX_TO_ST_DTYPE: dict[Any, str] = {}
 _ST_TO_MX_DTYPE: dict[str, Any] = {}
+_ST_DTYPE_TO_ALLOC_MX: dict[str, Any] = {}
 _ST_DTYPE_TO_NP: dict[str, Any] = {}
 
 if HAS_MLX:
@@ -960,6 +967,8 @@ if HAS_MLX:
         mx.bool_: "BOOL",
     }
     _ST_TO_MX_DTYPE = {v: k for k, v in _MX_TO_ST_DTYPE.items()}
+    _ST_DTYPE_TO_ALLOC_MX = dict(_ST_TO_MX_DTYPE)
+    _ST_DTYPE_TO_ALLOC_MX["BF16"] = mx.uint16
 
 _ST_DTYPE_TO_NP = {
     "F16": np.float16,
@@ -975,6 +984,199 @@ _ST_DTYPE_TO_NP = {
     "U64": np.uint64,
     "BOOL": np.bool_,
 }
+
+_ST_DTYPE_ITEMSIZE: dict[str, int] = {
+    "F16": 2,
+    "F32": 4,
+    "BF16": 2,
+    "I8": 1,
+    "I16": 2,
+    "I32": 4,
+    "I64": 8,
+    "U8": 1,
+    "U16": 2,
+    "U32": 4,
+    "U64": 8,
+    "BOOL": 1,
+}
+
+# Lazy shared CPU worker pool for pure-CPU memoryview byte copies and
+# read-only OS page-cache warming. Worker threads NEVER call MLX or Metal APIs
+# (all mx.eval / mx.empty / memoryview creation runs strictly on the caller
+# thread), avoiding the Metal command-encoder contention documented in
+# MLX #978/#1040/#1106/#1437/#1558.
+_TENSOR_PARALLEL_MIN_BYTES = 65536
+_TENSOR_IO_EXECUTOR: ThreadPoolExecutor | None = None
+_TENSOR_IO_EXECUTOR_LOCK = threading.Lock()
+_SKIPPED_LAYER_PLACEHOLDER: tuple[Any, Any] | None = None
+
+
+def _shutdown_tensor_io_executor() -> None:
+    global _TENSOR_IO_EXECUTOR
+    with _TENSOR_IO_EXECUTOR_LOCK:
+        executor = _TENSOR_IO_EXECUTOR
+        _TENSOR_IO_EXECUTOR = None
+    if executor is not None:
+        executor.shutdown(wait=False, cancel_futures=True)
+
+
+def _get_tensor_io_executor() -> ThreadPoolExecutor:
+    global _TENSOR_IO_EXECUTOR
+    executor = _TENSOR_IO_EXECUTOR
+    if executor is not None:
+        return executor
+    with _TENSOR_IO_EXECUTOR_LOCK:
+        if _TENSOR_IO_EXECUTOR is None:
+            workers = min(8, max(2, os.cpu_count() or 4))
+            _TENSOR_IO_EXECUTOR = ThreadPoolExecutor(
+                max_workers=workers,
+                thread_name_prefix="omlx-cache-io",
+            )
+            atexit.register(_shutdown_tensor_io_executor)
+        return _TENSOR_IO_EXECUTOR
+
+
+def _get_skipped_layer_placeholder() -> tuple[Any, Any]:
+    """Return a tiny shared placeholder for skipped split-GDN layers."""
+    global _SKIPPED_LAYER_PLACEHOLDER
+    if _SKIPPED_LAYER_PLACEHOLDER is None:
+        z = mx.zeros((1,), dtype=mx.float32)
+        mx.eval(z)
+        _SKIPPED_LAYER_PLACEHOLDER = (z, z)
+    return _SKIPPED_LAYER_PLACEHOLDER
+
+
+def _parse_layer_index(tensor_name: str) -> int | None:
+    """Extract integer layer index from ``layer_{i}_...`` tensor keys."""
+    if not tensor_name.startswith("layer_"):
+        return None
+    end = tensor_name.find("_", 6)
+    if end <= 6:
+        return None
+    try:
+        return int(tensor_name[6:end])
+    except ValueError:
+        return None
+
+
+def _copy_mv_to_bytes(mv: memoryview) -> bytes:
+    if mv.c_contiguous:
+        with mv.cast("B") as bmv:
+            return np.frombuffer(bmv, dtype=np.uint8).tobytes()
+    return bytes(mv)
+
+
+def _copy_bytes_into_mv(item: tuple[memoryview, bytes]) -> None:
+    dst_mv, raw = item
+    # np.copyto releases the GIL in C, achieving ~100+ GB/s across threads
+    # on Apple Silicon unified memory (vs Python memoryview slice assign which
+    # holds the GIL).
+    np.copyto(
+        np.frombuffer(dst_mv, dtype=np.uint8),
+        np.frombuffer(raw, dtype=np.uint8),
+    )
+
+
+_DARWIN_F_RDADVISE = 44
+_MAX_RDADVISE_CHUNK = 0x7FFF_0000
+
+
+def _warm_single_file(path: Path, chunk_bytes: int = 8 * 1024**2) -> int:
+    """Advise the kernel to asynchronously read ``path`` into OS page cache.
+
+    On macOS uses ``F_RDADVISE`` (~0.1 ms, zero CPU copy on warm page cache,
+    parallel NVMe readahead when cold). Falls back to ``posix_fadvise`` or
+    plain read-through on other platforms. Never touches MLX/Metal.
+    """
+    try:
+        file_size = path.stat().st_size
+        if file_size <= 0:
+            return 0
+        if sys.platform == "darwin":
+            fd = os.open(str(path), os.O_RDONLY)
+            try:
+                offset = 0
+                remaining = file_size
+                while remaining > 0:
+                    span = min(remaining, _MAX_RDADVISE_CHUNK)
+                    fcntl.fcntl(
+                        fd,
+                        _DARWIN_F_RDADVISE,
+                        struct.pack("qi", offset, span),
+                    )
+                    offset += span
+                    remaining -= span
+                return file_size
+            finally:
+                os.close(fd)
+        if hasattr(os, "posix_fadvise") and hasattr(os, "POSIX_FADV_WILLNEED"):
+            fd = os.open(str(path), os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, file_size, os.POSIX_FADV_WILLNEED)
+                return file_size
+            finally:
+                os.close(fd)
+        view = memoryview(bytearray(chunk_bytes))
+        n_bytes = 0
+        with open(path, "rb", buffering=0) as f:
+            while got := f.readinto(view):
+                n_bytes += got
+        return n_bytes
+    except OSError as exc:
+        logger.debug("SSD warm skipped %s: %s", path, exc)
+        return 0
+
+
+def _read_safetensors_header_metadata(file_path: Path) -> dict[str, str] | None:
+    """Read and validate only the safetensors JSON header without loading tensors.
+
+    Avoids mapping/allocating multi-hundred-MB tensor payloads during startup
+    cache scans while rejecting truncated or structurally invalid files.
+    """
+    try:
+        file_size = file_path.stat().st_size
+        if file_size < 8:
+            return None
+        with open(file_path, "rb") as f:
+            header_len_bytes = f.read(8)
+            if len(header_len_bytes) != 8:
+                return None
+            (header_len,) = struct.unpack("<Q", header_len_bytes)
+            if header_len == 0 or header_len > 64 * 1024 * 1024:
+                return None
+            if 8 + header_len > file_size:
+                return None
+            header_bytes = f.read(header_len)
+            if len(header_bytes) != header_len:
+                return None
+        header = json.loads(header_bytes.decode("utf-8"))
+        if not isinstance(header, dict):
+            return None
+        data_region_size = file_size - 8 - header_len
+        for key, value in header.items():
+            if key == "__metadata__":
+                if not isinstance(value, dict):
+                    return None
+                continue
+            if not isinstance(value, dict):
+                return None
+            offsets = value.get("data_offsets")
+            if (
+                not isinstance(offsets, list)
+                or len(offsets) != 2
+                or not isinstance(offsets[0], int)
+                or not isinstance(offsets[1], int)
+                or offsets[0] < 0
+                or offsets[1] < offsets[0]
+                or offsets[1] > data_region_size
+            ):
+                return None
+        metadata = header.get("__metadata__")
+        if metadata is None:
+            return {}
+        return metadata
+    except Exception:
+        return None
 
 
 def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
@@ -1008,6 +1210,67 @@ def _extract_tensor_bytes(arr: mx.array) -> tuple[bytes, str, list[int]]:
     return raw, dtype_str, shape
 
 
+def _extract_tensors_bytes_batch(
+    arrays: dict[str, Any],
+) -> dict[str, tuple[bytes, str, list[int]]]:
+    """Batch-extract raw bytes for a block's tensor dict.
+
+    Replaces per-tensor serial ``mx.eval`` calls (~100-200 sync barriers per
+    block) with a single batched ``mx.eval`` on the calling thread followed by
+    multi-threaded pure-CPU ``memoryview`` copies for large tensors.
+    """
+    if not arrays:
+        return {}
+    if not HAS_MLX or mx is None:
+        return {name: _extract_tensor_bytes(arr) for name, arr in arrays.items()}
+
+    items: list[tuple[str, Any, str, list[int]]] = []
+    views_to_eval: list[Any] = []
+    for name, arr in arrays.items():
+        dtype = getattr(arr, "dtype", None)
+        dtype_str = _MX_TO_ST_DTYPE.get(dtype)
+        if dtype_str is None:
+            return {k: _extract_tensor_bytes(v) for k, v in arrays.items()}
+        shape = list(arr.shape)
+        view_arr = arr.view(mx.uint16) if dtype == mx.bfloat16 else arr
+        views_to_eval.append(view_arr)
+        items.append((name, view_arr, dtype_str, shape))
+
+    mx.eval(*views_to_eval)
+
+    tensors_raw: dict[str, tuple[bytes, str, list[int]]] = {}
+    big_items: list[tuple[str, memoryview, str, list[int]]] = []
+    opened_mvs: list[memoryview] = []
+    try:
+        for name, view_arr, dtype_str, shape in items:
+            mv = memoryview(view_arr)
+            opened_mvs.append(mv)
+            if mv.nbytes >= _TENSOR_PARALLEL_MIN_BYTES:
+                big_items.append((name, mv, dtype_str, shape))
+            else:
+                tensors_raw[name] = (bytes(mv), dtype_str, shape)
+
+        if len(big_items) >= 2:
+            raws = list(
+                _get_tensor_io_executor().map(
+                    _copy_mv_to_bytes, (mv for _, mv, _, _ in big_items)
+                )
+            )
+            for (name, _mv, dtype_str, shape), raw in zip(big_items, raws):
+                tensors_raw[name] = (raw, dtype_str, shape)
+        else:
+            for name, mv, dtype_str, shape in big_items:
+                tensors_raw[name] = (bytes(mv), dtype_str, shape)
+    except TypeError:
+        # Mocked/non-buffer arrays in unit tests fall back cleanly.
+        return {name: _extract_tensor_bytes(arr) for name, arr in arrays.items()}
+    finally:
+        for mv in opened_mvs:
+            mv.release()
+
+    return tensors_raw
+
+
 def _restore_tensor_from_bytes(
     raw: bytes, dtype_str: str, shape: list[int]
 ) -> mx.array:
@@ -1025,10 +1288,12 @@ def _restore_tensor_from_bytes(
     """
     np_dtype = _ST_DTYPE_TO_NP[dtype_str]
     np_arr = np.frombuffer(raw, dtype=np_dtype)
+    if shape:
+        np_arr = np_arr.reshape(shape)
     arr = mx.array(np_arr)
     if dtype_str == "BF16":
         arr = arr.view(mx.bfloat16)
-    return arr.reshape(shape)
+    return arr if shape else arr.reshape(shape)
 
 
 def _fsync_parent_dir(path: str | Path) -> None:
@@ -1110,7 +1375,7 @@ def _write_safetensors_no_mx(
     pad = (8 - len(header_json) % 8) % 8
     header_json += b" " * pad
 
-    with open(path, "wb") as f:
+    with open(path, "wb", buffering=1024 * 1024) as f:
         f.write(struct.pack("<Q", len(header_json)))
         f.write(header_json)
         for d in all_data:
@@ -1861,6 +2126,7 @@ class PagedSSDCacheManager(CacheManager):
     SUBDIR_CHARS = "0123456789abcdef"
     _GDN_SIDECAR_DIRNAME = "_gdn_sidecars"
     _GDN_SIGNATURE_DIGEST_LENGTH = 64
+    _supports_skip_layer_indices = True
 
     def __init__(
         self,
@@ -2317,9 +2583,7 @@ class PagedSSDCacheManager(CacheManager):
         Returns True when the entry was retained, False on failure.
         """
         try:
-            promoted_raw = {}
-            for name, arr in arrays.items():
-                promoted_raw[name] = _extract_tensor_bytes(arr)
+            promoted_raw = _extract_tensors_bytes_batch(arrays)
             entry = {
                 "tensors_raw": promoted_raw,
                 "file_metadata": (
@@ -2561,50 +2825,73 @@ class PagedSSDCacheManager(CacheManager):
         unreadable_orphans = 0
         added: list[PagedSSDBlockMetadata] = []
 
+        file_paths: list[Path] = []
         for subdir in self.SUBDIR_CHARS:
             subdir_path = self._cache_dir / subdir
             if not subdir_path.exists():
                 continue
+            file_paths.extend(subdir_path.glob("*.safetensors"))
 
-            for file_path in subdir_path.glob("*.safetensors"):
-                scanned += 1
+        if len(file_paths) >= 16:
+            metadata_results: list[tuple[Path, PagedSSDBlockMetadata | None, Exception | None]] = []
+
+            def _read_one(fp: Path) -> tuple[Path, PagedSSDBlockMetadata | None, Exception | None]:
                 try:
-                    metadata = self._read_file_metadata(file_path)
-                    if metadata is None:
-                        # An unreadable tmp file is a torn write. Skip recent
-                        # ones, which another manager may still be writing.
-                        stem = file_path.stem
-                        try:
-                            tmp_is_stale = (
-                                time.time() - file_path.stat().st_mtime
-                                > _STALE_TMP_CLEANUP_SECONDS
-                            )
-                        except OSError:
-                            tmp_is_stale = False
-                        if ("_tmp_" in stem or stem.endswith("_tmp")) and tmp_is_stale:
-                            with contextlib.suppress(OSError):
-                                file_path.unlink()
-                            orphaned_tmp_cleaned += 1
-                        else:
-                            unreadable_orphans += 1
-                        continue
-                    known = self._directory_index.get(metadata.block_hash)
-                    if known is not None:
-                        # Another manager's reads are newer than the file mtime.
-                        metadata.last_access = known.last_access
-                    if not self._is_compatible_block(metadata):
-                        skipped_incompatible += 1
-                        skipped_incompatible_bytes += metadata.file_size
-                        if known is None:
-                            self._directory_index.add(metadata)
-                            added.append(metadata)
-                        continue
-                    self._index.add(metadata)
-                    added.append(metadata)
-                    indexed += 1
-                except Exception as e:
-                    logger.warning(f"Failed to read {file_path}: {e}")
-                    errors += 1
+                    return (fp, self._read_file_metadata(fp), None)
+                except Exception as exc:
+                    return (fp, None, exc)
+
+            metadata_results = list(_get_tensor_io_executor().map(_read_one, file_paths))
+        else:
+            metadata_results = []
+            for fp in file_paths:
+                try:
+                    metadata_results.append((fp, self._read_file_metadata(fp), None))
+                except Exception as exc:
+                    metadata_results.append((fp, None, exc))
+
+        for file_path, metadata, read_error in metadata_results:
+            scanned += 1
+            if read_error is not None:
+                logger.warning(f"Failed to read {file_path}: {read_error}")
+                errors += 1
+                continue
+            try:
+                if metadata is None:
+                    # An unreadable tmp file is a torn write. Skip recent
+                    # ones, which another manager may still be writing.
+                    stem = file_path.stem
+                    try:
+                        tmp_is_stale = (
+                            time.time() - file_path.stat().st_mtime
+                            > _STALE_TMP_CLEANUP_SECONDS
+                        )
+                    except OSError:
+                        tmp_is_stale = False
+                    if ("_tmp_" in stem or stem.endswith("_tmp")) and tmp_is_stale:
+                        with contextlib.suppress(OSError):
+                            file_path.unlink()
+                        orphaned_tmp_cleaned += 1
+                    else:
+                        unreadable_orphans += 1
+                    continue
+                known = self._directory_index.get(metadata.block_hash)
+                if known is not None:
+                    # Another manager's reads are newer than the file mtime.
+                    metadata.last_access = known.last_access
+                if not self._is_compatible_block(metadata):
+                    skipped_incompatible += 1
+                    skipped_incompatible_bytes += metadata.file_size
+                    if known is None:
+                        self._directory_index.add(metadata)
+                        added.append(metadata)
+                    continue
+                self._index.add(metadata)
+                added.append(metadata)
+                indexed += 1
+            except Exception as e:
+                logger.warning(f"Failed to read {file_path}: {e}")
+                errors += 1
 
         sidecars_indexed, sidecars_skipped, sidecars_bytes = (
             self._scan_existing_gdn_sidecars()
@@ -2880,6 +3167,28 @@ class PagedSSDCacheManager(CacheManager):
                 ],
                 used_legacy_fp32_fallback=used_legacy_fp32_fallback,
             )
+
+    def peek_gdn_checkpoint_path(
+        self, source_block_hash: bytes, cache_signature: str
+    ) -> Path | None:
+        """Return an existing GDN sidecar path without mutating LRU state."""
+        if self._hot_cache_only or self._cache_dir is None:
+            return None
+        if not isinstance(source_block_hash, bytes) or not source_block_hash:
+            return None
+        if not isinstance(cache_signature, str):
+            return None
+        with self._lock:
+            for candidate in self._gdn_signature_candidates(cache_signature):
+                signature_digest = self._gdn_signature_digest(candidate)
+                metadata = self._gdn_sidecar_index.get(
+                    source_block_hash, signature_digest
+                )
+                if metadata is not None and self._is_safe_gdn_sidecar_file(
+                    metadata.file_path
+                ):
+                    return metadata.file_path
+            return None
 
     def has_gdn_checkpoint(
         self, source_block_hash: bytes, cache_signature: str
@@ -3283,8 +3592,11 @@ class PagedSSDCacheManager(CacheManager):
             return None
 
         try:
-            # Load just the metadata without loading tensors
-            _, metadata = mx.load(str(file_path), return_metadata=True)
+            # Read only the safetensors JSON header without mapping/allocating
+            # tensor payloads.
+            metadata = _read_safetensors_header_metadata(file_path)
+            if metadata is None:
+                return None
 
             block_hash_hex = metadata.get("block_hash", "")
             if not block_hash_hex:
@@ -3928,16 +4240,15 @@ class PagedSSDCacheManager(CacheManager):
             # Merge CacheList sub_count metadata
             metadata.update(cache_list_meta)
 
-            # Last-mile materialization happens in _extract_tensor_bytes.
+            # Last-mile materialization happens in _extract_tensors_bytes_batch.
             # scheduler._cleanup_finished still pre-dispatches real KV arrays,
             # but store_cache creates additional lazy slices, clones, and
-            # placeholders here after that collection step. Evaluate those
-            # derived arrays before memoryview() so the buffer protocol never
-            # becomes the first MLX eval site on the store-cache worker thread.
+            # placeholders here after that collection step. Evaluate all
+            # derived arrays in one batched mx.eval before memoryview() so the
+            # buffer protocol never becomes an implicit MLX eval site on the
+            # store-cache worker thread.
             # Race history: #978/#1040/#1106/#1437/#1558.
-            tensors_raw = {}
-            for name, arr in arrays.items():
-                tensors_raw[name] = _extract_tensor_bytes(arr)
+            tensors_raw = _extract_tensors_bytes_batch(arrays)
 
             # Estimate file size: raw tensor bytes + safetensors header.
             # The header is JSON-encoded per tensor (name + dtype + shape +
@@ -4086,6 +4397,8 @@ class PagedSSDCacheManager(CacheManager):
         file_metadata: dict[str, str],
         num_layers: int,
         layer_cache_types: list[str] | None = None,
+        *,
+        skip_layer_indices: frozenset[int] | None = None,
     ) -> list[Any] | None:
         """Reconstruct cache_data list from flattened arrays and metadata.
 
@@ -4144,6 +4457,15 @@ class PagedSSDCacheManager(CacheManager):
                 if layer_cache_types and i < len(layer_cache_types)
                 else None
             )
+
+            if (
+                skip_layer_indices
+                and i in skip_layer_indices
+                and cache_type is not None
+                and CacheTypeRegistry.is_arrays_family(cache_type)
+            ):
+                cache_data.append(_get_skipped_layer_placeholder())
+                continue
 
             affine_scheme = next(
                 (
@@ -4293,20 +4615,89 @@ class PagedSSDCacheManager(CacheManager):
         return cache_data
 
     @staticmethod
+    def _effective_skip_layer_indices(
+        skip_layer_indices: frozenset[int] | None,
+        layer_cache_types: list[str] | None,
+    ) -> frozenset[int] | None:
+        """Keep only layer indices confirmed as Arrays-family by block metadata."""
+        if not skip_layer_indices or not layer_cache_types:
+            return None
+        confirmed = frozenset(
+            i
+            for i in skip_layer_indices
+            if 0 <= i < len(layer_cache_types)
+            and CacheTypeRegistry.is_arrays_family(layer_cache_types[i])
+        )
+        return confirmed or None
+
+    @staticmethod
     def _arrays_from_tensors_raw(
         tensors_raw: dict[str, tuple[bytes, str, list[int]]],
+        *,
+        skip_layer_indices: frozenset[int] | None = None,
     ) -> dict[str, mx.array]:
         """Convert raw bytes dict back to mx.array dict for _reconstruct_cache_data.
 
+        Uses batched ``mx.empty`` allocation + multi-threaded pure-CPU
+        ``memoryview`` copies for large tensors (zero MLX/Metal calls from
+        worker threads), and skips deserializing layers whose state will be
+        overlaid from an external split-GDN sidecar.
+
         Args:
             tensors_raw: Dict of {name: (raw_bytes, dtype_str, shape)}.
+            skip_layer_indices: Optional set of layer indices whose tensors can
+                be skipped safely.
 
         Returns:
             Dict of {name: mx.array} with correct dtypes and shapes.
         """
-        arrays = {}
+        arrays: dict[str, Any] = {}
+        can_use_empty = bool(HAS_MLX and mx is not None and hasattr(mx, "empty"))
+        big_items: list[tuple[str, Any, str, bytes]] = []
+
         for name, (raw, dtype_str, shape) in tensors_raw.items():
+            if skip_layer_indices:
+                layer_idx = _parse_layer_index(name)
+                if layer_idx is not None and layer_idx in skip_layer_indices:
+                    continue
+            if (
+                can_use_empty
+                and len(raw) >= _TENSOR_PARALLEL_MIN_BYTES
+                and shape
+                and all(d > 0 for d in shape)
+            ):
+                alloc_dt = _ST_DTYPE_TO_ALLOC_MX.get(dtype_str)
+                itemsize = _ST_DTYPE_ITEMSIZE.get(dtype_str, 0)
+                if alloc_dt is not None and itemsize > 0:
+                    expected_bytes = math.prod(shape) * itemsize
+                    if expected_bytes == len(raw):
+                        dst = mx.empty(shape, dtype=alloc_dt)
+                        big_items.append((name, dst, dtype_str, raw))
+                        continue
             arrays[name] = _restore_tensor_from_bytes(raw, dtype_str, shape)
+
+        if big_items:
+            mx.eval(*(dst for _, dst, _, _ in big_items))
+            copy_jobs: list[tuple[memoryview, bytes]] = []
+            opened_mvs: list[memoryview] = []
+            try:
+                for _name, dst, _dtype_str, raw in big_items:
+                    mv = memoryview(dst).cast("B")
+                    opened_mvs.append(mv)
+                    copy_jobs.append((mv, raw))
+                if len(copy_jobs) >= 2:
+                    list(
+                        _get_tensor_io_executor().map(_copy_bytes_into_mv, copy_jobs)
+                    )
+                else:
+                    for dst_mv, raw in copy_jobs:
+                        dst_mv[:] = raw
+            finally:
+                for mv in opened_mvs:
+                    mv.release()
+            for name, dst, dtype_str, _raw in big_items:
+                arrays[name] = dst.view(mx.bfloat16) if dtype_str == "BF16" else dst
+
         return arrays
 
     def load_block(self, block_hash: bytes) -> list[Any] | None:
@@ -4471,6 +4862,8 @@ class PagedSSDCacheManager(CacheManager):
         self,
         block_hash: bytes,
         promote_to_hot_cache: bool = True,
+        *,
+        skip_layer_indices: frozenset[int] | None = None,
     ) -> tuple[list[Any] | None, dict[str, Any] | None]:
         """
         Load a KV cache block with its metadata from SSD storage.
@@ -4504,14 +4897,19 @@ class PagedSSDCacheManager(CacheManager):
         entry = self._hot_cache_get(block_hash)
         if entry is not None:
             blk_meta = entry["block_metadata"]
+            effective_skip = self._effective_skip_layer_indices(
+                skip_layer_indices, entry["layer_cache_types"]
+            )
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
+                entry["tensors_raw"],
+                skip_layer_indices=effective_skip,
             )
             cache_data = self._reconstruct_cache_data(
                 arrays,
                 entry["file_metadata"],
                 entry["num_layers"],
                 entry["layer_cache_types"],
+                skip_layer_indices=effective_skip,
             )
             if cache_data is None:
                 return None, None
@@ -4541,14 +4939,19 @@ class PagedSSDCacheManager(CacheManager):
         entry = self._pending_write_buffer_get(block_hash)
         if entry is not None:
             blk_meta = entry["block_metadata"]
+            effective_skip = self._effective_skip_layer_indices(
+                skip_layer_indices, entry["layer_cache_types"]
+            )
             arrays = entry.get("arrays") or self._arrays_from_tensors_raw(
-                entry["tensors_raw"]
+                entry["tensors_raw"],
+                skip_layer_indices=effective_skip,
             )
             cache_data = self._reconstruct_cache_data(
                 arrays,
                 entry["file_metadata"],
                 entry["num_layers"],
                 entry["layer_cache_types"],
+                skip_layer_indices=effective_skip,
             )
             if cache_data is None:
                 return None, None
@@ -4617,11 +5020,15 @@ class PagedSSDCacheManager(CacheManager):
                 except (json.JSONDecodeError, TypeError):
                     layer_cache_types = None
 
+            effective_skip = self._effective_skip_layer_indices(
+                skip_layer_indices, layer_cache_types
+            )
             cache_data = self._reconstruct_cache_data(
                 arrays,
                 file_metadata,
                 block_metadata.num_layers,
                 layer_cache_types,
+                skip_layer_indices=effective_skip,
             )
             if cache_data is None:
                 return None, None
@@ -4728,6 +5135,39 @@ class PagedSSDCacheManager(CacheManager):
                 continue
             n_files += 1
         return n_files, n_bytes
+
+    def warm_ssd_blocks_parallel(
+        self,
+        block_hashes: list[bytes],
+        extra_paths: list[Path] | None = None,
+    ) -> int:
+        """Warm multiple cold SSD block files into OS page cache in parallel.
+
+        Uses pure-Python file I/O with zero MLX/Metal calls so NVMe parallel
+        queue depth is saturated before serial ``mx.load()`` on the calling
+        thread.
+        """
+        if self._hot_cache_only:
+            return 0
+        paths: list[Path] = []
+        seen: set[Path] = set()
+        for path, _size in self.prefetch_candidates(block_hashes):
+            if path not in seen and path.is_file():
+                seen.add(path)
+                paths.append(path)
+        if extra_paths:
+            for path in extra_paths:
+                if path is not None and path not in seen and path.is_file():
+                    seen.add(path)
+                    paths.append(path)
+        if len(paths) < 2:
+            return 0
+        if sys.platform == "darwin":
+            for path in paths:
+                _warm_single_file(path)
+        else:
+            list(_get_tensor_io_executor().map(_warm_single_file, paths))
+        return len(paths)
 
     def get_block_metadata(self, block_hash: bytes) -> PagedSSDBlockMetadata | None:
         """
@@ -4861,6 +5301,11 @@ class PagedSSDCacheManager(CacheManager):
             except Exception as e:
                 logger.warning(f"Preload failed for block {block_hash.hex()[:16]}: {e}")
                 return False
+
+        # Warm cold SSD files into OS page cache in parallel (pure Python I/O,
+        # zero MLX/Metal calls) before running serial mx.load() on the calling
+        # thread.
+        self.warm_ssd_blocks_parallel([bh for bh, _ in to_load])
 
         # Serialized, matching load_block's discipline (see the comment at
         # the top of this file's single-block load path, ~3773-3778): a

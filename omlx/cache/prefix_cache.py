@@ -1551,6 +1551,7 @@ class BlockAwarePrefixCache(CacheManager):
                     snapshot_cache_data=snapshot_cache_data,
                     externalize_arrays=split_gdn_layout,
                     live_state_at_true_end=live_state_at_true_end,
+                    clone_full_slice=False,
                 )
 
                 if block_kv_data and not self._block_token_count_matches_slices(
@@ -2533,6 +2534,7 @@ class BlockAwarePrefixCache(CacheManager):
         snapshot_cache_data: list[dict[str, Any]] | None = None,
         externalize_arrays: bool = False,
         live_state_at_true_end: bool = False,
+        clone_full_slice: bool = True,
     ) -> list[tuple[Any, Any]] | None:
         """
         Extract tensor slices for a single block from cache data.
@@ -2663,18 +2665,30 @@ class BlockAwarePrefixCache(CacheManager):
                                 and hasattr(elem, "shape")
                                 and info.sequence_axis < len(elem.shape)
                             ):
-                                slices = [slice(None)] * len(elem.shape)
-                                slices[info.sequence_axis] = slice(
-                                    start_idx, actual_end
-                                )
-                                sliced_elements.append(
-                                    self._clone_tensor(elem[tuple(slices)])
-                                )
+                                elem_axis_len = elem.shape[info.sequence_axis]
+                                if (
+                                    not clone_full_slice
+                                    and start_idx == 0
+                                    and actual_end == elem_axis_len
+                                ):
+                                    sliced_elements.append(elem)
+                                else:
+                                    slices = [slice(None)] * len(elem.shape)
+                                    slices[info.sequence_axis] = slice(
+                                        start_idx, actual_end
+                                    )
+                                    sliced_elements.append(
+                                        self._clone_tensor(elem[tuple(slices)])
+                                    )
                             else:
                                 sliced_elements.append(
-                                    self._clone_tensor(elem)
-                                    if hasattr(elem, "shape")
-                                    else elem
+                                    elem
+                                    if not clone_full_slice
+                                    else (
+                                        self._clone_tensor(elem)
+                                        if hasattr(elem, "shape")
+                                        else elem
+                                    )
                                 )
                         block_slices.append(
                             ("__nstate__", cache_type_name, sliced_elements)
@@ -2690,6 +2704,7 @@ class BlockAwarePrefixCache(CacheManager):
 
                     # KV cache shape: (batch, n_kv_heads, seq_len, head_dim)
                     # Slice along seq_len dimension (axis 2)
+                    full_contiguous = False
                     if not hasattr(keys, "shape") or len(keys.shape) < 4:
                         # Handle 3D case (no batch dimension)
                         if hasattr(keys, "shape") and len(keys.shape) == 3:
@@ -2697,8 +2712,13 @@ class BlockAwarePrefixCache(CacheManager):
                             actual_end = min(row_end, seq_len)
                             if row_start >= actual_end:
                                 continue
-                            keys_slice = keys[:, row_start:actual_end, :]
-                            values_slice = values[:, row_start:actual_end, :]
+                            if row_start == 0 and actual_end == seq_len:
+                                full_contiguous = True
+                                keys_slice = keys
+                                values_slice = values
+                            else:
+                                keys_slice = keys[:, row_start:actual_end, :]
+                                values_slice = values[:, row_start:actual_end, :]
                         else:
                             logger.debug(
                                 f"Layer {layer_idx}: unexpected tensor shape for {cache_type_name}"
@@ -2713,19 +2733,35 @@ class BlockAwarePrefixCache(CacheManager):
                             actual_end = min(row_end, seq_len)
                             if row_start >= actual_end:
                                 continue
-                            keys_slice = keys[:, :, row_start:actual_end, :]
-                            values_slice = values[:, :, row_start:actual_end, :]
+                            if row_start == 0 and actual_end == seq_len:
+                                full_contiguous = True
+                                keys_slice = keys
+                                values_slice = values
+                            else:
+                                keys_slice = keys[:, :, row_start:actual_end, :]
+                                values_slice = values[:, :, row_start:actual_end, :]
                         else:
-                            keys_slice = keys[:, :, row_start:row_end, :]
-                            values_slice = values[:, :, row_start:row_end, :]
+                            if row_start == 0 and row_end == seq_len:
+                                full_contiguous = True
+                                keys_slice = keys
+                                values_slice = values
+                            else:
+                                keys_slice = keys[:, :, row_start:row_end, :]
+                                values_slice = values[:, :, row_start:row_end, :]
 
-                    # Detach slices so block-level eviction can free memory
-                    block_slices.append(
-                        (
-                            self._clone_tensor(keys_slice),
-                            self._clone_tensor(values_slice),
+                    # Detach slices so block-level eviction can free memory.
+                    # When storing directly to SSD (clone_full_slice=False) and
+                    # no sub-slicing occurred, save_block immediately extracts
+                    # independent raw bytes so an extra GPU copy is redundant.
+                    if full_contiguous and not clone_full_slice:
+                        block_slices.append((keys_slice, values_slice))
+                    else:
+                        block_slices.append(
+                            (
+                                self._clone_tensor(keys_slice),
+                                self._clone_tensor(values_slice),
+                            )
                         )
-                    )
                 elif CacheTypeRegistry.is_rotating_family(cache_type_name):
                     # RotatingKVCache: boundary-snapshot strategy, or live
                     # state only when the caller has verified nothing was
@@ -3428,6 +3464,62 @@ class BlockAwarePrefixCache(CacheManager):
             )
             snapshot_drop_state: dict[str, Any] = {}
 
+            # Pre-compute split-GDN skipped ArraysCache layers and warm cold
+            # SSD files (multi-block + endpoint GDN sidecar) into OS page cache
+            # in parallel before serial mx.load() on the calling thread.
+            supports_fast_ssd = (
+                getattr(self.paged_ssd_cache, "_supports_skip_layer_indices", False)
+                is True
+            )
+            skip_arrays_layers: frozenset[int] | None = None
+            split_gdn_expected = bool(
+                layer_cache_types
+                and self._gdn_split_layout_supported(layer_cache_types)
+            )
+            if supports_fast_ssd and split_gdn_expected and layer_cache_types:
+                skip_arrays_layers = (
+                    frozenset(
+                        i
+                        for i, t in enumerate(layer_cache_types)
+                        if CacheTypeRegistry.is_arrays_family(t)
+                    )
+                    or None
+                )
+
+            if supports_fast_ssd:
+                warm_hashes: list[bytes] = []
+                for bid in block_table.block_ids:
+                    blk = self.paged_cache.allocated_blocks.get(bid)
+                    if blk is None or blk.block_hash is None:
+                        break
+                    warm_hashes.append(blk.block_hash)
+                extra_warm_paths: list[Path] | None = None
+                if split_gdn_expected and warm_hashes and layer_cache_types:
+                    sig_builder = getattr(
+                        self.paged_ssd_cache, "gdn_cache_signature_for", None
+                    ) or getattr(self.paged_ssd_cache, "cache_signature_for", None)
+                    peek_fn = getattr(
+                        self.paged_ssd_cache, "peek_gdn_checkpoint_path", None
+                    )
+                    if callable(sig_builder) and callable(peek_fn):
+                        try:
+                            warm_sig = sig_builder(
+                                model_name=self.paged_cache.model_name,
+                                num_layers=len(layer_cache_types),
+                                block_size=self.block_size,
+                                layer_cache_types=layer_cache_types,
+                            )
+                            sidecar_path = peek_fn(warm_hashes[-1], warm_sig)
+                            if sidecar_path is not None:
+                                extra_warm_paths = [sidecar_path]
+                        except Exception:
+                            extra_warm_paths = None
+                warm_fn = getattr(
+                    self.paged_ssd_cache, "warm_ssd_blocks_parallel", None
+                )
+                if callable(warm_fn) and (len(warm_hashes) >= 2 or extra_warm_paths):
+                    warm_fn(warm_hashes, extra_paths=extra_warm_paths)
+
             for idx, block_id in enumerate(block_table.block_ids):
                 block = self.paged_cache.allocated_blocks.get(block_id)
                 if not block:
@@ -3446,12 +3538,29 @@ class BlockAwarePrefixCache(CacheManager):
                     break  # Stop here, use valid prefix
 
                 # Load with metadata for type information
-                block_data, block_metadata = (
-                    self.paged_ssd_cache.load_block_with_metadata(
-                        block.block_hash,
-                        promote_to_hot_cache=promote_to_hot_cache,
+                if skip_arrays_layers is not None:
+                    try:
+                        block_data, block_metadata = (
+                            self.paged_ssd_cache.load_block_with_metadata(
+                                block.block_hash,
+                                promote_to_hot_cache=promote_to_hot_cache,
+                                skip_layer_indices=skip_arrays_layers,
+                            )
+                        )
+                    except TypeError:
+                        block_data, block_metadata = (
+                            self.paged_ssd_cache.load_block_with_metadata(
+                                block.block_hash,
+                                promote_to_hot_cache=promote_to_hot_cache,
+                            )
+                        )
+                else:
+                    block_data, block_metadata = (
+                        self.paged_ssd_cache.load_block_with_metadata(
+                            block.block_hash,
+                            promote_to_hot_cache=promote_to_hot_cache,
+                        )
                     )
-                )
                 if block_data is None:
                     logger.debug(
                         f"Failed to load block {block_id} from tiered cache, "
@@ -4758,7 +4867,10 @@ class BlockAwarePrefixCache(CacheManager):
                             state_dict[info.name] = elem
                         layer_states.append(state_dict)
 
-                    concat_state = marker_handler.concatenate_states(layer_states)
+                    if len(layer_states) == 1:
+                        concat_state = layer_states[0]
+                    else:
+                        concat_state = marker_handler.concatenate_states(layer_states)
                     cache = marker_handler.reconstruct_cache(concat_state, None)
                     if cache is None:
                         logger.error(
@@ -4848,9 +4960,18 @@ class BlockAwarePrefixCache(CacheManager):
 
                 # Reconstruct using appropriate handler
                 if handler.supports_block_slicing:
-                    # Standard concatenation for KVCache
-                    concat_state = handler.concatenate_states(layer_states)
-                    concat_state["offset"] = valid_token_count
+                    # Standard concatenation for KVCache (skip no-op concat on
+                    # single-block hits).
+                    if len(layer_states) == 1 and cache_type_name == "KVCache":
+                        concat_state = {
+                            "keys": layer_states[0]["keys"],
+                            "values": layer_states[0]["values"],
+                            "offset": valid_token_count,
+                            "cache_type": handler.cache_type.value,
+                        }
+                    else:
+                        concat_state = handler.concatenate_states(layer_states)
+                        concat_state["offset"] = valid_token_count
                     cache = handler.reconstruct_cache(concat_state, meta_state)
                 else:
                     # Non-sliceable cache: use latest state
